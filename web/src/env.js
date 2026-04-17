@@ -1,0 +1,55 @@
+import { createEnv } from "@t3-oss/env-nextjs";
+import { z } from "zod";
+
+export const env = createEnv({
+  /**
+   * Specify your server-side environment variables schema here. This way you can ensure the app
+   * isn't built with invalid env vars.
+   */
+  server: {
+    SUPABASE_URL: z.string().url(),
+    SUPABASE_KEY: z.string().min(1),
+    OPENROUTER_API_KEY: z.string().min(1).optional(),
+    MODEL: z.string().min(1).optional(),
+    ELEVENLABS_KEY: z.string().min(1),
+    DISCORD_WEBHOOK_URL: z.string().url().optional(),
+    NODE_ENV: z
+      .enum(["development", "test", "production"])
+      .default("development"),
+  },
+
+  /**
+   * Specify your client-side environment variables schema here. This way you can ensure the app
+   * isn't built with invalid env vars. To expose them to the client, prefix them with
+   * `NEXT_PUBLIC_`.
+   */
+  client: {
+    NEXT_PUBLIC_MAPBOX_TOKEN: z.string().min(1),
+  },
+
+  /**
+   * You can't destruct `process.env` as a regular object in the Next.js edge runtimes (e.g.
+   * middlewares) or client-side so we need to destruct manually.
+   */
+  runtimeEnv: {
+    SUPABASE_URL: process.env.SUPABASE_URL,
+    SUPABASE_KEY: process.env.SUPABASE_KEY,
+    OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
+    MODEL: process.env.MODEL,
+    ELEVENLABS_KEY: process.env.ELEVENLABS_KEY,
+    NODE_ENV: process.env.NODE_ENV,
+
+    NEXT_PUBLIC_MAPBOX_TOKEN: process.env.NEXT_PUBLIC_MAPBOX_TOKEN,
+    DISCORD_WEBHOOK_URL: process.env.DISCORD_WEBHOOK_URL,
+  },
+  /**
+   * Run `build` or `dev` with `SKIP_ENV_VALIDATION` to skip env validation. This is especially
+   * useful for Docker builds.
+   */
+  skipValidation: true,
+  /**
+   * Makes it so that empty strings are treated as undefined. `SOME_VAR: z.string()` and
+   * `SOME_VAR=''` will throw an error.
+   */
+  emptyStringAsUndefined: true,
+});
