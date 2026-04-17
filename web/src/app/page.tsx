@@ -1,6 +1,5 @@
-import "./styles/globals.css";
-import LandingPage from "@/components/LandingPage";
+import LandingPage from "~/app/_components/LandingPage";
 
-export default function Page() {
+export default function Home() {
   return <LandingPage />;
 }

@@ -682,7 +682,7 @@ export function ExperimentalPanel({
     { id: "cost", label: "Cost Estimator", icon: "◆", desc: "Capital & operating costs", accent: "text-emerald-600" },
     { id: "gaps", label: "Ward Gaps", icon: "◍", desc: "Unserved BBMP wards (highest pop first)", accent: "text-rose-600" },
     { id: "catchment", label: "Catchment Zones", icon: "◎", desc: "Station radius overlay", accent: "text-emerald-600" },
-    { id: "export", label: "Export Data", icon: "↓", desc: "CSV & Markdown downloads", accent: "text-stone-600" },
+    // { id: "export", label: "Export Data", icon: "↓", desc: "CSV & Markdown downloads", accent: "text-stone-600" },
     { id: "measure", label: "Measure Distance", icon: "⇔", desc: "Click-to-measure on map", accent: "text-amber-600" },
     { id: "elevation", label: "Elevation Profile", icon: "◬", desc: "Terrain height along route", accent: "text-teal-600" },
     { id: "disruption", label: "Disruption Zones", icon: "◯", desc: "Noise & impact buffers", accent: "text-rose-600" },
@@ -695,7 +695,7 @@ export function ExperimentalPanel({
   return (
     <div className="rounded-xl border border-[#D7D7D7] bg-white shadow-sm w-64 overflow-hidden flex flex-col max-h-[calc(100vh-120px)]" style={style}>
       {/* header */}
-      <button onClick={() => { setOpen((v) => !v); if (open) setTab(null); }} className="flex w-full items-center justify-between px-4 py-3 text-left shrink-0">
+      {/* <button onClick={() => { setOpen((v) => !v); if (open) setTab(null); }} className="flex w-full items-center justify-between px-4 py-3 text-left shrink-0">
         <div className="flex items-center gap-2">
           <span className="text-xs font-semibold text-stone-400 uppercase tracking-widest">Tools</span>
           <span className="rounded-full bg-violet-100 px-1.5 py-0.5 text-[9px] font-bold text-violet-600 uppercase tracking-wide">beta</span>
@@ -703,7 +703,7 @@ export function ExperimentalPanel({
         <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-stone-400 transition-transform shrink-0 ${open ? "" : "-rotate-90"}`}>
           <path d="M2 3l3 4 3-4H2z" />
         </svg>
-      </button>
+      </button> */}
 
       {open && (
         <>
@@ -1233,7 +1233,7 @@ export function ExperimentalPanel({
                     <SectionLabel>Select route</SectionLabel>
                     <select value={propRouteId} onChange={(e) => setPropRouteId(e.target.value)} className="w-full rounded-lg border border-stone-200 px-2.5 py-1.5 text-xs text-stone-700 outline-none focus:border-stone-400 bg-white">
                       <option value="">— pick a route —</option>
-                      {routes.filter((r) => r.type !== "bus" && r.type !== "streetcar").map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
+                      {routes.filter((r) => r.type !== "bus").map((r) => <option key={r.id} value={r.id}>{r.name}</option>)}
                     </select>
                   </div>
                   {!propRoute ? (
@@ -1248,7 +1248,7 @@ export function ExperimentalPanel({
                         />
                         <StatCard
                           label="Est. land cost"
-                          value={`$${(propRoute.stops.length * (propRoute.type === "subway" ? 12 : propRoute.type === "go_train" ? 25 : 4)).toFixed(0)}M`}
+                          value={`$${(propRoute.stops.length * (propRoute.type === "subway" ? 12 : 4)).toFixed(0)}M`}
                           sub="rough estimate"
                         />
                       </div>
@@ -1496,7 +1496,7 @@ export function ExperimentalPanel({
               )}
 
               {/* ── Export ── */}
-              {tab === "export" && (
+              {false && tab === "export" && (
                 <div className="space-y-2">
                   <SectionLabel>Export map image</SectionLabel>
                   <div className="grid grid-cols-2 gap-1.5 mb-2">

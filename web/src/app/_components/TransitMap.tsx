@@ -849,6 +849,7 @@ export function TransitMap() {
   const [showIEDropdown, setShowIEDropdown] = useState(false);
   const ieDropdownRef = useRef<HTMLDivElement>(null);
   const [showSettingsMenu, setShowSettingsMenu] = useState(false);
+  const [showLinesPanel, setShowLinesPanel] = useState(false);
   const settingsMenuRef = useRef<HTMLDivElement>(null);
   const [advancedMode, setAdvancedMode] = useState(false);
   const [experimentalFeatures, setExperimentalFeatures] = useState(false);
@@ -4208,8 +4209,22 @@ return (
   <div className="relative h-full w-full">
     <div ref={containerRef} className="h-full w-full" />
 
+    {/* Lines toggle — left side only */}
+    <div className="absolute top-6 left-6 z-30 pointer-events-auto">
+      <button
+        onClick={() => setShowLinesPanel((v) => !v)}
+        className={`flex h-13 w-13 items-center justify-center rounded-xl border bg-white shadow-sm transition-colors ${showLinesPanel ? "border-stone-400 text-stone-800" : "border-[#D7D7D7] text-stone-500 hover:text-stone-800"}`}
+        aria-label="Toggle Lines panel"
+      >
+        <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M3 4h10M3 8h10M3 12h10" />
+        </svg>
+      </button>
+    </div>
+
     {/* Lines legend + neighbourhood panel — top left */}
-    <div className="absolute top-6 left-6 flex flex-col pointer-events-auto" style={{ maxHeight: "calc(100vh - 48px)" }}>
+    {showLinesPanel && (
+    <div className="absolute top-22 left-6 flex flex-col pointer-events-auto" style={{ maxHeight: "calc(100vh - 48px)" }}>
       <div className="rounded-xl border border-[#D7D7D7] bg-white dark:bg-stone-900 dark:border-stone-700 shadow-sm w-64 flex flex-col overflow-hidden shrink-0" style={experimentalFeatures ? { height: linesHeight } : { maxHeight: "calc(100vh - 96px)" }}>
         {/* sticky header */}
         <div className="px-4 pt-4 pb-2 shrink-0">
@@ -4412,12 +4427,12 @@ return (
             New Line
           </button>
           {/* {advancedMode && (
-            // <button
-            //   onClick={() => setShowGameMode(true)}
-            //   className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-100 transition-colors"
-            // >
-            //   🎮 Game Mode
-            // </button>
+            <button
+              onClick={() => setShowGameMode(true)}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-100 transition-colors"
+            >
+              🎮 Game Mode
+            </button>
           )} */}
         </div>
       </div>
@@ -4491,6 +4506,7 @@ return (
       )}
 
     </div>
+    )}
 
     {focusedNeighbourhood && (
       <div className="absolute bottom-6 left-6 pointer-events-auto z-20">
@@ -4609,19 +4625,17 @@ return (
       </div>
     )}
 
-    {/* Top-center toolbar */}
-    <div className="pointer-events-none absolute top-5 left-0 right-0 flex justify-center gap-2">
+    {/* Top-center toolbar in notch shell */}
+    <div className="pointer-events-none absolute top-0 left-0 right-0 z-20 flex justify-center">
+      <div className="relative mt-0 w-[min(60vw,640px)]">
+        <div className={`pointer-events-auto rounded-b-[34px] border-2 bg-white px-3 py-2 shadow-[0_12px_28px_-20px_rgba(15,23,42,0.45)] ${mapStyleMode === "dark" ? "border-transparent" : "border-white"}`}>
+          <div className="flex items-center justify-center gap-2 overflow-visible whitespace-nowrap">
       {/* Heatmap toggle */}
       <button
         onClick={() => setShowHeatmap((v) => !v)}
-        className={`pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-[#D7D7D7] bg-white px-6 text-base font-normal shadow-sm transition-all ${showHeatmap ? "text-stone-700" : "text-stone-400"
+        className={`pointer-events-auto px-2 py-1 text-sm font-medium transition-colors ${showHeatmap ? "text-stone-800" : "text-stone-500 hover:text-stone-700"
           }`}
       >
-        {popLoading ? (
-          <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-stone-300 border-t-stone-500" />
-        ) : (
-          <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: showHeatmap ? "#ef4444" : "#d1d5db" }} />
-        )}
         Population Density
       </button>
 
@@ -4629,11 +4643,8 @@ return (
       <div className="relative pointer-events-auto">
         <button
           onClick={() => setShowStylePicker((v) => !v)}
-          className="flex h-13 items-center gap-2.5 rounded-xl border border-[#D7D7D7] bg-white px-4 text-sm font-medium text-stone-600 shadow-sm transition-all hover:bg-stone-50"
+          className="flex items-center gap-1 px-2 py-1 text-sm font-medium text-stone-600 transition-colors hover:text-stone-800"
         >
-          <svg viewBox="0 0 20 20" fill="none" className="h-4 w-4 shrink-0" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-            <rect x="2" y="2" width="7" height="7" rx="1.5" /><rect x="11" y="2" width="7" height="7" rx="1.5" /><rect x="2" y="11" width="7" height="7" rx="1.5" /><rect x="11" y="11" width="7" height="7" rx="1.5" />
-          </svg>
           {{
             streets: "Streets",
             dark: "Dark",
@@ -4671,18 +4682,15 @@ return (
 
       {/* Draw toolbar — wrapped in relative so the badge can anchor to it */}
       <div className="relative">
-        <div className="pointer-events-auto flex h-13 items-center gap-1 rounded-xl border border-[#D7D7D7] bg-white px-2 shadow-sm">
+        <div className="pointer-events-auto flex items-center gap-1 px-1">
           {/* Normal (default/view — no active tool) */}
           <div className="group relative">
             <button
               onClick={() => handleSetDrawMode("normal")}
-              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${drawMode === "normal" ? "bg-stone-100 text-stone-900" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
+              className={`px-2 py-1 text-sm font-medium transition-colors ${drawMode === "normal" ? (mapStyleMode === "dark" ? "text-white" : "text-stone-900") : "text-stone-500 hover:text-stone-700"
                 }`}
             >
-              {/* Arrow cursor */}
-              <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5">
-                <path d="M4 1.5 L4 17 L8 13 L11 19 L13 18 L10 12 L16 12 Z" />
-              </svg>
+              Explore
             </button>
             <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
               Explore mode
@@ -4690,20 +4698,16 @@ return (
             </div>
           </div>
 
-          <div className="mx-1 h-6 w-px bg-stone-200" />
+          <div className="mx-1 h-4 w-px bg-stone-200" />
 
           {/* Select neighbourhoods */}
           <div className="group relative">
             <button
               onClick={() => handleSetDrawMode("select")}
-              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${drawMode === "select" ? "bg-indigo-50 text-indigo-600" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
+              className={`px-2 py-1 text-sm font-medium transition-colors ${drawMode === "select" ? "text-indigo-700" : "text-stone-500 hover:text-stone-700"
                 }`}
             >
-              {/* Cursor + dashed selection box — indicates click-to-select-region */}
-              <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5">
-                <path d="M2.5 1.5 L2.5 12.5 L5.5 9.5 L7.5 14 L9 13.3 L7 8.8 L11 8.8 Z" />
-                <rect x="11.5" y="11" width="7" height="7" rx="1" fill="none" stroke="currentColor" strokeWidth="1.3" strokeDasharray="2 1.2" />
-              </svg>
+              Select
             </button>
             <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
               Select neighbourhoods
@@ -4739,17 +4743,14 @@ return (
           </div> */}
 
           {/* Undo / Redo */}
-          <div className="mx-1 h-6 w-px bg-stone-200" />
+          <div className="mx-1 h-4 w-px bg-stone-200" />
           <div className="group relative">
             <button
               onClick={handleUndo}
               disabled={!canUndo}
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-stone-50 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
+              className="px-2 py-1 text-sm font-medium text-stone-500 transition-colors hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
             >
-              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
-                <path d="M3 9a6 6 0 1 1 1.5 4" />
-                <polyline points="3 4 3 9 8 9" />
-              </svg>
+              Undo
             </button>
             <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
               Undo <span className="opacity-60">⌘Z</span>
@@ -4760,12 +4761,9 @@ return (
             <button
               onClick={handleRedo}
               disabled={!canRedo}
-              className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-stone-50 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
+              className="px-2 py-1 text-sm font-medium text-stone-500 transition-colors hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
             >
-              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
-                <path d="M17 9a6 6 0 1 0-1.5 4" />
-                <polyline points="17 4 17 9 12 9" />
-              </svg>
+              Redo
             </button>
             <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
               Redo <span className="opacity-60">⌘⇧Z</span>
@@ -4776,15 +4774,13 @@ return (
           {/* Clear button — visible when there's a drawn boundary or selected neighbourhoods */}
           {hasSelection && (
             <>
-              <div className="mx-1 h-6 w-px bg-stone-200" />
+              <div className="mx-1 h-4 w-px bg-stone-200" />
               <div className="group relative">
                 <button
                   onClick={handleClearAll}
-                  className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-red-50 hover:text-red-500"
+                  className="px-2 py-1 text-sm font-medium text-stone-500 transition-colors hover:text-red-500"
                 >
-                  <svg viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4">
-                    <path fillRule="evenodd" d="M8.75 1A2.75 2.75 0 0 0 6 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 1 0 .23 1.482l.149-.022.841 10.518A2.75 2.75 0 0 0 7.596 19h4.807a2.75 2.75 0 0 0 2.742-2.53l.841-10.52.149.023a.75.75 0 0 0 .23-1.482A41.03 41.03 0 0 0 14 4.193v-.443A2.75 2.75 0 0 0 11.25 1h-2.5ZM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4ZM8.58 7.72a.75.75 0 0 0-1.5.06l.3 7.5a.75.75 0 1 0 1.5-.06l-.3-7.5Zm4.34.06a.75.75 0 1 0-1.5-.06l-.3 7.5a.75.75 0 1 0 1.5.06l.3-7.5Z" clipRule="evenodd" />
-                  </svg>
+                  Clear
                 </button>
                 <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
                   Clear selection
@@ -4810,6 +4806,9 @@ return (
         )}
 
       </div>
+        </div>
+      </div>
+    </div>
     </div>
 
     {simState && (
@@ -5092,6 +5091,10 @@ return (
     {/* Import / Export — top right */}
     <div className="pointer-events-none absolute top-5 right-6 z-10 flex items-start gap-2">
 
+      {/* Import / Export controls hidden from UI; keep code/handlers intact */}
+      {false && (
+        <>
+
       {/* ── Wide screens: two full-width buttons ── */}
       <button
         onClick={handleImport}
@@ -5178,6 +5181,8 @@ return (
           </div>
         )}
       </div>
+        </>
+      )}
 
       {/* ── Settings menu ── */}
       <div ref={settingsMenuRef} className="pointer-events-auto relative">
@@ -5230,7 +5235,7 @@ return (
               {([
                 ["Coverage zones", showCoverageZones, () => setShowCoverageZones((v) => !v), "sky"] as const,
                 ["Service heatmap", showServiceHeatmap, () => setShowServiceHeatmap((v) => !v), "orange"] as const,
-                ["Live vehicles", showLiveVehicles, () => setShowLiveVehicles((v) => !v), "emerald"] as const,
+                // ["Live vehicles", showLiveVehicles, () => setShowLiveVehicles((v) => !v), "emerald"] as const,
                 ["Catchment circles", showCatchment, () => setShowCatchment((v) => !v), "emerald"] as const,
                 ["Disruption zones", showDisruption, () => setShowDisruption((v) => !v), "rose"] as const,
                 ["Measure distance", measureMode, () => setMeasureMode((v) => !v), "amber"] as const,
@@ -5251,7 +5256,7 @@ return (
                 ["Dark mode", darkMode, () => setDarkMode((v) => !v)],
                 ["High contrast", highContrast, () => setHighContrast((v) => !v)],
                 ["Imperial units", imperial, () => setImperial((v) => !v)],
-                ["Tools panel", advancedMode, () => { const next = !advancedMode; setAdvancedMode(next); setExperimentalFeatures(next); }],
+                // ["Tools panel", advancedMode, () => { const next = !advancedMode; setAdvancedMode(next); setExperimentalFeatures(next); }],
                 ...(experimentalFeatures ? [["GO Transit", showGoTrain, () => setShowGoTrain((v) => !v)] as [string, boolean, () => void]] : []),
               ] as [string, boolean, () => void][]).map(([label, on, toggle]) => (
                 <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">

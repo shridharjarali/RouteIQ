@@ -1,5 +1,5 @@
 """
-Standalone script to filter a Statistics Canada census subdivision shapefile
+Standalone script to filter a Statistics India census subdivision shapefile
 by province (PRUID) and convert the result to GeoJSON.
 
 Usage:

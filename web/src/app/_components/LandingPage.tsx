@@ -312,11 +312,11 @@ export default function LandingPage() {
           {/* CTA button — matches map's "Generate Route" style */}
           <Link
             href="/map"
-            className="mt-6 flex h-18 items-center gap-3 rounded-xl border border-white/80 bg-black/35 px-7 text-xl font-normal text-white shadow-sm transition-all hover:bg-white/10"
-            style={{ ...fadeUp("0.35s"), opacity: 0.9, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}
+            className="mt-6 flex h-12 items-center gap-2 rounded-full border px-5 text-sm font-medium shadow-sm transition-all hover:bg-gray-100"
+            style={{ ...fadeUp("0.35s"), backgroundColor: "#ffffff", color: "#000000", borderColor: "#ffffff" }}
           >
             Start Mapping
-            <span style={{color: "white", fontWeight: 700}}>→</span>
+            <span style={{ color: "black", fontWeight: 700 }}>→</span>
           </Link>
         </div>
       </div>
