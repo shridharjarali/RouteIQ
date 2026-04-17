@@ -53,3 +53,7 @@ User Browser (Next.js UI) -> Mapbox GL + Draw (Map and Edit) -> Next.js API Rout
 - Open API for third-party urban planning tools.
 - Collaboration features for team-based planning sessions.
 - AI-generated route suggestions based on city growth data.
+
+
+
+
