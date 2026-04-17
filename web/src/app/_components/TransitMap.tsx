@@ -1,0 +1,5539 @@
+"use client";
+
+import MapboxDraw from "@mapbox/mapbox-gl-draw";
+import "@mapbox/mapbox-gl-draw/dist/mapbox-gl-draw.css";
+import mapboxgl from "mapbox-gl";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { haversineKm, computeStationPopulations, type PopRow } from "~/app/map/geo-utils";
+import {
+  ROUTES,
+  BUS_ROUTES,
+  GO_TRAIN_ROUTES,
+  type GeneratedRoute,
+  type Stop,
+  type Route,
+} from "~/app/map/transit-data";
+import { routeToGeoJSON, stopsToGeoJSON, geomBBox, portalsToGeoJSON, undergroundToGeoJSON, snapToShape } from "./map/geo";
+import { NeighbourhoodPanel } from "./map/NeighbourhoodPanel";
+import { RoutePanel } from "./map/RoutePanel";
+import { GeneratedRoutePanel } from "./map/GeneratedRoutePanel";
+import { StationPopup } from "./map/StationPopup";
+import { NewLineModal } from "./map/NewLineModal";
+import { ExperimentalPanel } from "./map/ExperimentalPanel";
+import { GameMode } from "./map/GameMode";
+import { ChangelogModal } from "./map/ChangelogModal";
+import { FeedbackModal } from "./map/FeedbackModal";
+import { ChatPanel, type ParsedRoute, type ToolCallEvent } from "./ChatPanel";
+
+type DrawMode = "normal" | "select" | "boundary";
+
+const TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN ?? "";
+const BANGALORE: [number, number] = [77.5946, 12.9716];
+const BENGALURU_CENTER: [number, number] = BANGALORE;
+
+// ─── helpers ─────────────────────────────────────────────────────────────────
+
+/** Returns a darker border colour for a route's outline layer.
+ *  Known route colours use exact hardcoded values; anything else
+ *  gets a computed darkening based on perceptual luma. */
+function darkenColor(hex: string): string {
+  if (!/^#[0-9a-fA-F]{6}$/.test(hex)) return hex;
+
+  // Exact matches for the built-in lines
+  const known: Record<string, string> = {
+    "#FFCD00": "#E3A007", // Line 1 – yellow → amber
+    "#00A650": "#005C2E", // Line 2 – green  → forest green
+    "#B100CD": "#5B006B", // Line 3 – purple → deep purple
+  };
+  const match = known[hex.toUpperCase()];
+  if (match) return match;
+
+  // Fallback: compute a perceptually-weighted lightness reduction
+  const r = parseInt(hex.slice(1, 3), 16);
+  const g = parseInt(hex.slice(3, 5), 16);
+  const b = parseInt(hex.slice(5, 7), 16);
+  const luma = (0.299 * r + 0.587 * g + 0.114 * b) / 255;
+  // High-luma colours darken less; low-luma colours darken more
+  // (calibrated so the three known pairs map almost exactly)
+  const factor = 0.51 + 1.05 * Math.pow(luma, 3.6);
+
+  const rn = r / 255, gn = g / 255, bn = b / 255;
+  const max = Math.max(rn, gn, bn), min = Math.min(rn, gn, bn);
+  const delta = max - min;
+  let h = 0, s = 0;
+  const l = (max + min) / 2;
+  if (delta > 0) {
+    s = delta / (1 - Math.abs(2 * l - 1));
+    if (max === rn) h = (((gn - bn) / delta) % 6 + 6) % 6;
+    else if (max === gn) h = (bn - rn) / delta + 2;
+    else h = (rn - gn) / delta + 4;
+    h *= 60;
+  }
+  const newL = l * factor;
+  const c = (1 - Math.abs(2 * newL - 1)) * s;
+  const x = c * (1 - Math.abs(((h / 60) % 2) - 1));
+  const m = newL - c / 2;
+  let r2 = 0, g2 = 0, b2 = 0;
+  if (h < 60) { r2 = c; g2 = x; }
+  else if (h < 120) { r2 = x; g2 = c; }
+  else if (h < 180) { g2 = c; b2 = x; }
+  else if (h < 240) { g2 = x; b2 = c; }
+  else if (h < 300) { r2 = x; b2 = c; }
+  else { r2 = c; b2 = x; }
+  const toHex = (v: number) =>
+    Math.round(Math.max(0, Math.min(255, (v + m) * 255))).toString(16).padStart(2, "0");
+  return `#${toHex(r2)}${toHex(g2)}${toHex(b2)}`;
+}
+
+/** Approximate circle as a closed ring of [lng,lat] pairs. */
+function circlePolygon(center: [number, number], radiusM: number, steps = 36): [number, number][] {
+  const lngPerM = 1 / (111320 * Math.cos(center[1] * Math.PI / 180));
+  const latPerM = 1 / 110540;
+  return Array.from({ length: steps + 1 }, (_, i) => {
+    const a = (i / steps) * 2 * Math.PI;
+    return [center[0] + Math.cos(a) * radiusM * lngPerM, center[1] + Math.sin(a) * radiusM * latPerM] as [number, number];
+  });
+}
+
+function parseCsvLine(line: string): string[] {
+  const out: string[] = [];
+  let current = "";
+  let inQuotes = false;
+
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === '"') {
+      if (inQuotes && line[i + 1] === '"') {
+        current += '"';
+        i++;
+      } else {
+        inQuotes = !inQuotes;
+      }
+      continue;
+    }
+    if (ch === "," && !inQuotes) {
+      out.push(current);
+      current = "";
+      continue;
+    }
+    current += ch;
+  }
+
+  out.push(current);
+  return out;
+}
+
+function parseMetroStationsCsv(text: string): GeoJSON.FeatureCollection<GeoJSON.Point> {
+  const lines = text.split(/\r?\n/).filter((line) => line.trim().length > 0);
+  if (lines.length <= 1) return { type: "FeatureCollection", features: [] };
+
+  const header = parseCsvLine(lines[0]!).map((h) => h.trim().toLowerCase());
+  const idxId = header.indexOf("station_id");
+  const idxName = header.indexOf("name");
+  const idxLon = header.indexOf("lon");
+  const idxLat = header.indexOf("lat");
+
+  if (idxName < 0 || idxLon < 0 || idxLat < 0) {
+    return { type: "FeatureCollection", features: [] };
+  }
+
+  const features: GeoJSON.Feature<GeoJSON.Point>[] = [];
+  for (const line of lines.slice(1)) {
+    const cols = parseCsvLine(line);
+    const name = (cols[idxName] ?? "").trim();
+    const lon = Number(cols[idxLon]);
+    const lat = Number(cols[idxLat]);
+    if (!name || !Number.isFinite(lon) || !Number.isFinite(lat)) continue;
+
+    const stationId = idxId >= 0 ? (cols[idxId] ?? "").trim() : "";
+    features.push({
+      type: "Feature",
+      id: stationId || String(features.length + 1),
+      properties: {
+        station_id: stationId || String(features.length + 1),
+        name,
+      },
+      geometry: {
+        type: "Point",
+        coordinates: [lon, lat],
+      },
+    });
+  }
+
+  return { type: "FeatureCollection", features };
+}
+
+function lineCoordsFromGeometry(geometry: GeoJSON.Geometry | null | undefined): [number, number][] {
+  if (!geometry) return [];
+  if (geometry.type === "LineString") {
+    return geometry.coordinates.map((c) => [Number(c[0]), Number(c[1])] as [number, number]);
+  }
+  if (geometry.type === "MultiLineString") {
+    return geometry.coordinates.flatMap((line) =>
+      line.map((c) => [Number(c[0]), Number(c[1])] as [number, number]),
+    );
+  }
+  return [];
+}
+
+function pointToSegmentDistanceKm(p: [number, number], a: [number, number], b: [number, number]): number {
+  const latRef = ((p[1] + a[1] + b[1]) / 3) * Math.PI / 180;
+  const kmPerDegLon = 111.320 * Math.cos(latRef);
+  const kmPerDegLat = 110.574;
+
+  const px = p[0] * kmPerDegLon;
+  const py = p[1] * kmPerDegLat;
+  const ax = a[0] * kmPerDegLon;
+  const ay = a[1] * kmPerDegLat;
+  const bx = b[0] * kmPerDegLon;
+  const by = b[1] * kmPerDegLat;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return Math.hypot(px - ax, py - ay);
+
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / len2));
+  const qx = ax + t * dx;
+  const qy = ay + t * dy;
+  return Math.hypot(px - qx, py - qy);
+}
+
+function minDistanceToLineKm(point: [number, number], line: [number, number][]): number {
+  if (line.length === 0) return Infinity;
+  if (line.length === 1) return haversineKm(point, line[0]!);
+  let best = Infinity;
+  for (let i = 0; i < line.length - 1; i++) {
+    const d = pointToSegmentDistanceKm(point, line[i]!, line[i + 1]!);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function nearestVertexIndex(point: [number, number], line: [number, number][]): number {
+  let bestIdx = 0;
+  let best = Infinity;
+  for (let i = 0; i < line.length; i++) {
+    const d = haversineKm(point, line[i]!);
+    if (d < best) {
+      best = d;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+type PlanningStop = {
+  name: string;
+  coords: [number, number];
+  source: "neighbourhood" | "station" | "boundary";
+};
+
+function routeLineForPlanning(route: Route): [number, number][] {
+  if (Array.isArray(route.shape) && route.shape.length >= 2) return route.shape;
+  return route.stops.map((s) => s.coords);
+}
+
+function snapToNearbyRouteVertex(
+  point: [number, number],
+  routes: Route[],
+  maxSnapKm = 1.25,
+): [number, number] {
+  let bestCoords = point;
+  let bestDistance = Infinity;
+
+  for (const route of routes) {
+    const line = routeLineForPlanning(route);
+    if (line.length === 0) continue;
+    const idx = nearestVertexIndex(point, line);
+    const vertex = line[idx]!;
+    const dist = haversineKm(point, vertex);
+    if (dist < bestDistance) {
+      bestDistance = dist;
+      bestCoords = vertex;
+    }
+  }
+
+  return bestDistance <= maxSnapKm ? bestCoords : point;
+}
+
+function normalizeLngLat(
+  coords: [number, number],
+  anchor: [number, number] = BENGALURU_CENTER,
+): [number, number] {
+  const [a, b] = coords;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return coords;
+
+  const asIs: [number, number] = [a, b];
+  const swapped: [number, number] = [b, a];
+  const secondCannotBeLat = Math.abs(b) > 90;
+  if (Math.abs(a) <= 90 && secondCannotBeLat) return swapped;
+
+  // If ambiguous, prefer the orientation closer to the current planning anchor.
+  const distAsIs = haversineKm(asIs, anchor);
+  const distSwapped = haversineKm(swapped, anchor);
+  return distSwapped + 5 < distAsIs ? swapped : asIs;
+}
+
+function normalizeParsedRoute(
+  route: ParsedRoute,
+  anchor: [number, number] = BENGALURU_CENTER,
+): Omit<ParsedRoute, "type"> & { type: Route["type"] } {
+  const normalizedType: Route["type"] = route.type === "streetcar" ? "lrt" : route.type;
+  return {
+    ...route,
+    type: normalizedType,
+    stops: route.stops
+      .map((stop) => ({ ...stop, coords: normalizeLngLat(stop.coords, anchor) }))
+      .filter((stop) => Number.isFinite(stop.coords[0]) && Number.isFinite(stop.coords[1])),
+  };
+}
+
+function orderPlanningStopsByNetwork(stops: PlanningStop[], routes: Route[]): PlanningStop[] {
+  if (stops.length < 2) return [...stops];
+
+  let bestLine: [number, number][] | null = null;
+  let bestNearbyCount = -1;
+  let bestAvgDistance = Infinity;
+
+  for (const route of routes) {
+    const line = routeLineForPlanning(route);
+    if (line.length < 2) continue;
+
+    const distances = stops.map((s) => minDistanceToLineKm(s.coords, line));
+    const nearbyCount = distances.filter((d) => d <= 1.8).length;
+    const avgDistance = distances.reduce((sum, d) => sum + d, 0) / distances.length;
+
+    if (
+      nearbyCount > bestNearbyCount
+      || (nearbyCount === bestNearbyCount && avgDistance < bestAvgDistance)
+    ) {
+      bestNearbyCount = nearbyCount;
+      bestAvgDistance = avgDistance;
+      bestLine = line;
+    }
+  }
+
+  if (!bestLine || bestNearbyCount < 2) {
+    return [...stops].sort((a, b) => a.coords[0] - b.coords[0]);
+  }
+
+  return [...stops].sort((a, b) => {
+    const aIdx = nearestVertexIndex(a.coords, bestLine);
+    const bIdx = nearestVertexIndex(b.coords, bestLine);
+    if (aIdx !== bIdx) return aIdx - bIdx;
+    if (a.coords[0] !== b.coords[0]) return a.coords[0] - b.coords[0];
+    return a.coords[1] - b.coords[1];
+  });
+}
+
+function pathLengthKm(stops: { name: string; coords: [number, number] }[]): number {
+  let total = 0;
+  for (let i = 1; i < stops.length; i++) {
+    total += haversineKm(stops[i - 1]!.coords, stops[i]!.coords);
+  }
+  return total;
+}
+
+function twoOptImprove(stops: { name: string; coords: [number, number] }[]): { name: string; coords: [number, number] }[] {
+  if (stops.length < 4) return stops;
+  const current = [...stops];
+  let improved = true;
+  let guard = 0;
+  while (improved && guard < 8) {
+    improved = false;
+    guard += 1;
+    for (let i = 1; i < current.length - 2; i++) {
+      for (let k = i + 1; k < current.length - 1; k++) {
+        const a = current[i - 1]!;
+        const b = current[i]!;
+        const c = current[k]!;
+        const d = current[k + 1]!;
+        const before = haversineKm(a.coords, b.coords) + haversineKm(c.coords, d.coords);
+        const after = haversineKm(a.coords, c.coords) + haversineKm(b.coords, d.coords);
+        if (after + 0.01 < before) {
+          const middle = current.slice(i, k + 1).reverse();
+          current.splice(i, k - i + 1, ...middle);
+          improved = true;
+        }
+      }
+    }
+  }
+  return current;
+}
+
+function optimizeStopSequence(stops: { name: string; coords: [number, number] }[]): { name: string; coords: [number, number] }[] {
+  if (stops.length <= 2) return stops;
+
+  const used = new Set<number>();
+  let bestI = 0;
+  let bestJ = 1;
+  let farthest = -1;
+  for (let i = 0; i < stops.length; i++) {
+    for (let j = i + 1; j < stops.length; j++) {
+      const d = haversineKm(stops[i]!.coords, stops[j]!.coords);
+      if (d > farthest) {
+        farthest = d;
+        bestI = i;
+        bestJ = j;
+      }
+    }
+  }
+
+  const path: { name: string; coords: [number, number] }[] = [stops[bestI]!, stops[bestJ]!];
+  used.add(bestI);
+  used.add(bestJ);
+
+  while (used.size < stops.length) {
+    let pick = -1;
+    let insertAt = 0;
+    let bestDelta = Infinity;
+
+    for (let idx = 0; idx < stops.length; idx++) {
+      if (used.has(idx)) continue;
+      const cand = stops[idx]!;
+
+      const prependDelta = haversineKm(cand.coords, path[0]!.coords);
+      if (prependDelta < bestDelta) {
+        bestDelta = prependDelta;
+        pick = idx;
+        insertAt = 0;
+      }
+
+      const appendDelta = haversineKm(path[path.length - 1]!.coords, cand.coords);
+      if (appendDelta < bestDelta) {
+        bestDelta = appendDelta;
+        pick = idx;
+        insertAt = path.length;
+      }
+
+      for (let i = 0; i < path.length - 1; i++) {
+        const a = path[i]!;
+        const b = path[i + 1]!;
+        const delta = haversineKm(a.coords, cand.coords) + haversineKm(cand.coords, b.coords) - haversineKm(a.coords, b.coords);
+        if (delta < bestDelta) {
+          bestDelta = delta;
+          pick = idx;
+          insertAt = i + 1;
+        }
+      }
+    }
+
+    if (pick < 0) break;
+    path.splice(insertAt, 0, stops[pick]!);
+    used.add(pick);
+  }
+
+  return twoOptImprove(path);
+}
+
+function metroColorByName(name: string, idx: number): string {
+  const n = name.toLowerCase();
+  if (n.includes("purple")) return "#9f7aea";
+  if (n.includes("green")) return "#4ade80";
+  if (n.includes("blue")) return "#60a5fa";
+  if (n.includes("yellow")) return "#facc15";
+  if (n.includes("red")) return "#f87171";
+  const palette = ["#7dd3fc", "#fdba74", "#86efac", "#f9a8d4", "#99f6e4", "#c4b5fd", "#fde68a"];
+  return palette[idx % palette.length]!;
+}
+
+function shortNameFromLineName(name: string, idx: number): string {
+  const words = name.replace(/[()]/g, " ").split(/\s+/).filter(Boolean);
+  const initials = words
+    .filter((w) => !["line", "reach", "phase", "metro", "namma"].includes(w.toLowerCase()))
+    .map((w) => w[0]?.toUpperCase() ?? "")
+    .join("")
+    .slice(0, 3);
+  if (initials.length >= 2) return initials;
+  const compact = name.replace(/[^a-z0-9]/gi, "").slice(0, 3).toUpperCase();
+  return compact || `L${idx + 1}`;
+}
+
+function colorFromString(seed: string): string {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash << 5) - hash + seed.charCodeAt(i);
+    hash |= 0;
+  }
+  const hue = Math.abs(hash) % 360;
+  return `hsl(${hue}, 72%, 52%)`;
+}
+
+type ParsedArchiveBusData = {
+  routes: Route[];
+  lineFeatures: GeoJSON.Feature<GeoJSON.LineString>[];
+  routeIdsByBaseName: Map<string, string[]>;
+  lineByRouteId: Map<string, [number, number][]>;
+  colorByRouteId: Map<string, string>;
+};
+
+function buildBusLineFeaturesFromRoutes(routes: Route[]): GeoJSON.Feature<GeoJSON.LineString>[] {
+  return routes.map((r, idx) => ({
+    type: "Feature" as const,
+    id: `${r.id}-${idx}`,
+    properties: { routeId: r.id, color: r.color, name: r.name },
+    geometry: {
+      type: "LineString" as const,
+      coordinates: (r.shape ?? r.stops.map((s) => s.coords)),
+    },
+  }));
+}
+
+function buildBusStopFeaturesFromRoutes(routes: Route[]): GeoJSON.Feature<GeoJSON.Point>[] {
+  return routes.flatMap((r) =>
+    r.stops.map((s) => ({
+      type: "Feature" as const,
+      properties: { routeId: r.id, color: r.color, name: s.name },
+      geometry: { type: "Point" as const, coordinates: s.coords },
+    })),
+  );
+}
+
+function parseArchiveBusRoutes(
+  fc: GeoJSON.FeatureCollection,
+): ParsedArchiveBusData {
+  const routes: Route[] = [];
+  const lineFeatures: GeoJSON.Feature<GeoJSON.LineString>[] = [];
+  const routeIdsByBaseName = new Map<string, string[]>();
+  const lineByRouteId = new Map<string, [number, number][]>();
+  const colorByRouteId = new Map<string, string>();
+  const routeIndexById = new Map<string, number>();
+
+  for (const ft of fc.features) {
+    const props = (ft.properties ?? {}) as Record<string, unknown>;
+    const baseName = String(props.name ?? props.route_id ?? props.id ?? "").trim();
+    if (!baseName) continue;
+    const direction = String(props.direction_id ?? "").trim();
+    const fullName = String(props.full_name ?? baseName).trim();
+    const routeId = direction ? `${baseName}__${direction}` : baseName;
+    const color = colorFromString(baseName);
+
+    const storeRoute = (coords: [number, number][]) => {
+      if (coords.length < 2) return;
+
+      if (routeIndexById.has(routeId)) {
+        const idx = routeIndexById.get(routeId)!;
+        const existing = routes[idx]!;
+        const mergedShape = [
+          ...(existing.shape ?? existing.stops.map((s) => s.coords)),
+          ...coords,
+        ];
+        routes[idx] = {
+          ...existing,
+          shape: mergedShape,
+          stops: [
+            { name: `${baseName} Start`, coords: mergedShape[0]! },
+            { name: `${baseName} End`, coords: mergedShape[mergedShape.length - 1]! },
+          ],
+        };
+        lineByRouteId.set(routeId, mergedShape);
+        return;
+      }
+
+      lineByRouteId.set(routeId, coords);
+      colorByRouteId.set(routeId, color);
+      routeIdsByBaseName.set(baseName, [...(routeIdsByBaseName.get(baseName) ?? []), routeId]);
+
+      routes.push({
+        id: routeId,
+        name: fullName,
+        shortName: baseName,
+        color,
+        textColor: "#ffffff",
+        type: "bus",
+        description: `Imported from archive routes.geojson (${coords.length} shape points)`,
+        frequency: typeof props.trip_count === "number" ? `${props.trip_count} trips/day` : "Scheduled service",
+        stops: [
+          { name: `${baseName} Start`, coords: coords[0]! },
+          { name: `${baseName} End`, coords: coords[coords.length - 1]! },
+        ],
+        shape: coords,
+      });
+      routeIndexById.set(routeId, routes.length - 1);
+
+      lineFeatures.push({
+        type: "Feature",
+        id: routeId,
+        properties: { routeId, color, name: fullName },
+        geometry: { type: "LineString", coordinates: coords },
+      });
+    };
+
+    if (ft.geometry?.type === "LineString") {
+      storeRoute(ft.geometry.coordinates.map((c) => [Number(c[0]), Number(c[1])] as [number, number]));
+      continue;
+    }
+
+    if (ft.geometry?.type === "MultiLineString") {
+      ft.geometry.coordinates.forEach((line) => {
+        if (!Array.isArray(line) || line.length < 2) return;
+        storeRoute(line.map((c) => [Number(c[0]), Number(c[1])] as [number, number]));
+      });
+    }
+  }
+
+  return { routes, lineFeatures, routeIdsByBaseName, lineByRouteId, colorByRouteId };
+}
+
+function mapArchiveStopsToRoutes(
+  stopsFc: GeoJSON.FeatureCollection,
+  parsed: ParsedArchiveBusData,
+): { stopFeatures: GeoJSON.Feature<GeoJSON.Point>[]; stopsByRouteId: Map<string, Stop[]> } {
+  const stopFeatures: GeoJSON.Feature<GeoJSON.Point>[] = [];
+  const stopsByRouteId = new Map<string, Stop[]>();
+  const dedupe = new Set<string>();
+
+  for (const ft of stopsFc.features) {
+    if (ft.geometry?.type !== "Point") continue;
+    const props = (ft.properties ?? {}) as Record<string, unknown>;
+    const stopName = String(props.name ?? "").trim();
+    if (!stopName) continue;
+
+    const routeList = Array.isArray(props.route_list) ? props.route_list : [];
+    const coords = [Number(ft.geometry.coordinates[0]), Number(ft.geometry.coordinates[1])] as [number, number];
+
+    for (const rawRouteName of routeList) {
+      const baseName = String(rawRouteName ?? "").trim();
+      if (!baseName) continue;
+      const routeIds = parsed.routeIdsByBaseName.get(baseName) ?? [];
+      for (const routeId of routeIds) {
+        const color = parsed.colorByRouteId.get(routeId) ?? "#0ea5e9";
+        const key = `${routeId}::${stopName}::${coords[0].toFixed(6)},${coords[1].toFixed(6)}`;
+        if (dedupe.has(key)) continue;
+        dedupe.add(key);
+
+        stopFeatures.push({
+          type: "Feature",
+          properties: { routeId, color, name: stopName },
+          geometry: { type: "Point", coordinates: coords },
+        });
+
+        const list = stopsByRouteId.get(routeId) ?? [];
+        list.push({ name: stopName, coords });
+        stopsByRouteId.set(routeId, list);
+      }
+    }
+  }
+
+  for (const [routeId, stops] of stopsByRouteId.entries()) {
+    const shape = parsed.lineByRouteId.get(routeId) ?? [];
+    const byOrder = stops
+      .map((s) => ({ s, idx: shape.length >= 2 ? nearestVertexIndex(s.coords, shape) : 0 }))
+      .sort((a, b) => a.idx - b.idx)
+      .map(({ s }) => s);
+    stopsByRouteId.set(routeId, byOrder);
+  }
+
+  return { stopFeatures, stopsByRouteId };
+}
+
+function estimateCostModel(type: Route["type"], routeLengthKm: number, stationCount: number): { totalCrores: number; perKmCrores: number; stationCrores: number; fixedCrores: number } {
+  const perKmCroresByType: Record<Route["type"], number> = {
+    subway: 550,
+    lrt: 220,
+    bus: 20,
+  };
+  const stationCroresByType: Record<Route["type"], number> = {
+    subway: 90,
+    lrt: 40,
+    bus: 8,
+  };
+  const fixedCroresByType: Record<Route["type"], number> = {
+    subway: 180,
+    lrt: 110,
+    bus: 20,
+  };
+
+  const perKmCrores = perKmCroresByType[type];
+  const stationCrores = stationCroresByType[type];
+  const fixedCrores = fixedCroresByType[type];
+  const totalCrores = Math.max(
+    200,
+    Math.round(routeLengthKm * perKmCrores + stationCount * stationCrores + fixedCrores),
+  );
+
+  return { totalCrores, perKmCrores, stationCrores, fixedCrores };
+}
+
+function formatInrCrores(crores: number): string {
+  return `₹${Math.round(crores).toLocaleString("en-IN")} Crores`;
+}
+
+function formatInrAnnual(rupeesPerYear: number): string {
+  const abs = Math.max(0, rupeesPerYear);
+  const crores = abs / 10_000_000;
+  if (crores >= 1) {
+    const digits = crores >= 100 ? 0 : 1;
+    return `₹${crores.toLocaleString("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: digits })} Crores/yr`;
+  }
+  const lakhs = abs / 100_000;
+  return `₹${lakhs.toLocaleString("en-IN", { minimumFractionDigits: 0, maximumFractionDigits: 1 })} Lakhs/yr`;
+}
+
+function parseInrCrores(value: string | undefined | null): number | null {
+  if (!value) return null;
+  const text = value.toLowerCase().replace(/,/g, "").trim();
+  const match = text.match(/(\d+(?:\.\d+)?)/);
+  if (!match) return null;
+  const n = Number(match[1]);
+  if (!Number.isFinite(n)) return null;
+  if (/(crore|cr)/.test(text)) return n;
+  if (/lakh/.test(text)) return n / 100;
+  return null;
+}
+
+function normalizeInrCost(value: string | undefined | null, fallbackCrores: number): string {
+  const parsed = parseInrCrores(value);
+  return formatInrCrores(parsed ?? fallbackCrores);
+}
+
+function normalizeInrAnnualSavings(value: string | undefined | null, fallbackRupeesPerYear: number): string {
+  if (!value) return formatInrAnnual(fallbackRupeesPerYear);
+  const text = value.toLowerCase();
+  if (text.includes("₹") || text.includes("rupee") || text.includes("crore") || text.includes("lakh")) {
+    const crores = parseInrCrores(value);
+    if (crores !== null) return formatInrAnnual(crores * 10_000_000);
+  }
+  return formatInrAnnual(fallbackRupeesPerYear);
+}
+
+function buildRoutesFromImportedMetro(
+  lines: GeoJSON.FeatureCollection,
+  stations: GeoJSON.FeatureCollection<GeoJSON.Point>,
+): Route[] {
+  const grouped = new Map<string, [number, number][]>();
+
+  for (const ft of lines.features) {
+    const props = (ft.properties ?? {}) as Record<string, unknown>;
+    const rawName = typeof props.Name === "string" ? props.Name.trim() : "";
+    if (!rawName) continue;
+
+    const coords = lineCoordsFromGeometry(ft.geometry);
+    if (coords.length < 2) continue;
+
+    const prev = grouped.get(rawName) ?? [];
+    if (prev.length > 0 && prev[prev.length - 1]?.[0] === coords[0]?.[0] && prev[prev.length - 1]?.[1] === coords[0]?.[1]) {
+      grouped.set(rawName, [...prev, ...coords.slice(1)]);
+    } else {
+      grouped.set(rawName, [...prev, ...coords]);
+    }
+  }
+
+  const stationList = stations.features
+    .map((f) => {
+      const p = (f.properties ?? {}) as Record<string, unknown>;
+      const name = typeof p.name === "string" ? p.name.trim() : "";
+      const c = f.geometry.coordinates;
+      if (!name) return null;
+      return { name, coords: [Number(c[0]), Number(c[1])] as [number, number] };
+    })
+    .filter((s): s is { name: string; coords: [number, number] } => s !== null);
+
+  const entries = [...grouped.entries()].sort((a, b) => a[0].localeCompare(b[0]));
+  return entries.map(([name, shape], idx) => {
+    const color = metroColorByName(name, idx);
+    const kind: Route["type"] = name.toLowerCase().includes("metro") ? "subway" : "lrt";
+
+    const nearby = stationList
+      .filter((s) => minDistanceToLineKm(s.coords, shape) <= 0.75)
+      .map((s) => ({ ...s, order: nearestVertexIndex(s.coords, shape) }))
+      .sort((a, b) => a.order - b.order);
+
+    const dedupStops: Route["stops"] = [];
+    const seenNames = new Set<string>();
+    for (const s of nearby) {
+      if (seenNames.has(s.name)) continue;
+      seenNames.add(s.name);
+      dedupStops.push({ name: s.name, coords: s.coords });
+    }
+
+    if (dedupStops.length < 2) {
+      dedupStops.length = 0;
+      dedupStops.push(
+        { name: `${name} Start`, coords: shape[0]! },
+        { name: `${name} End`, coords: shape[shape.length - 1]! },
+      );
+    }
+
+    return {
+      id: `blr-${idx + 1}`,
+      name,
+      shortName: shortNameFromLineName(name, idx),
+      color,
+      textColor: "#ffffff",
+      type: kind,
+      description: `Imported from metro_lines.geojson (${shape.length} shape points)`,
+      frequency: kind === "subway" ? "Every 5-10 min" : "Scheduled service",
+      stops: dedupStops,
+      shape,
+    } as Route;
+  });
+}
+
+// ─── shareable URL helpers ───────────────────────────────────────────────────
+
+async function compressToBase64(data: string): Promise<string> {
+  const stream = new CompressionStream("gzip");
+  const writer = stream.writable.getWriter();
+  writer.write(new TextEncoder().encode(data));
+  void writer.close();
+  const chunks: Uint8Array[] = [];
+  const reader = stream.readable.getReader();
+  for (; ;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); }
+  const total = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let off = 0; for (const c of chunks) { total.set(c, off); off += c.length; }
+  return btoa(String.fromCharCode(...total));
+}
+
+async function decompressFromBase64(b64: string): Promise<string> {
+  const bin = atob(b64);
+  const bytes = Uint8Array.from({ length: bin.length }, (_, i) => bin.charCodeAt(i));
+  const stream = new DecompressionStream("gzip");
+  const writer = stream.writable.getWriter();
+  writer.write(bytes);
+  void writer.close();
+  const chunks: Uint8Array[] = [];
+  const reader = stream.readable.getReader();
+  for (; ;) { const { done, value } = await reader.read(); if (done) break; chunks.push(value); }
+  const total = new Uint8Array(chunks.reduce((n, c) => n + c.length, 0));
+  let off = 0; for (const c of chunks) { total.set(c, off); off += c.length; }
+  return new TextDecoder().decode(total);
+}
+
+// ─── main map component ──────────────────────────────────────────────────────
+
+export function TransitMap() {
+  const containerRef = useRef<HTMLDivElement>(null);
+  const mapRef = useRef<mapboxgl.Map | null>(null);
+  const drawRef = useRef<MapboxDraw | null>(null);
+  const [selectedRoute, setSelectedRoute] = useState<Route | null>(null);
+  const [selectedStop, setSelectedStop] = useState<string | null>(null);
+  const [hoveredId, setHoveredId] = useState<string | null>(null);
+  const [isGenerating, setIsGenerating] = useState(false);
+  const [generatedRoute, setGeneratedRoute] = useState<GeneratedRoute | null>(null);
+  const [selectedGeneratedStop, setSelectedGeneratedStop] = useState<string | null>(null);
+  const [disabledStops, setDisabledStops] = useState<Set<string>>(new Set());
+  const [showHeatmap, setShowHeatmap] = useState(false);
+  const [isBirdsEye, setIsBirdsEye] = useState(false);
+  const [showTraffic, setShowTraffic] = useState(false);
+  const [trafficLoading, setTrafficLoading] = useState(false);
+  const [popLoading, setPopLoading] = useState(true);
+  const [mapLoaded, setMapLoaded] = useState(false);
+  const [populationGeoJSON, setPopulationGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [trafficGeoJSON, setTrafficGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [metroLinesGeoJSON, setMetroLinesGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [metroStationsGeoJSON, setMetroStationsGeoJSON] = useState<GeoJSON.FeatureCollection<GeoJSON.Point> | null>(null);
+  const [archiveBusRoutes, setArchiveBusRoutes] = useState<Route[]>([]);
+  const [archiveBusLineFeatures, setArchiveBusLineFeatures] = useState<GeoJSON.Feature<GeoJSON.LineString>[]>([]);
+  const [archiveBusStopFeatures, setArchiveBusStopFeatures] = useState<GeoJSON.Feature<GeoJSON.Point>[]>([]);
+  const [busDataMode, setBusDataMode] = useState<"archive" | "builtin">("archive");
+  const [useImportedMetro, setUseImportedMetro] = useState(false);
+  const [popRawData, setPopRawData] = useState<PopRow[]>([]);
+  const [drawMode, setDrawMode] = useState<DrawMode>("normal");
+  const [councilOpen, setCouncilOpen] = useState(false);
+  const [councilHasRun, setCouncilHasRun] = useState(false);
+  const [councilStartNew, setCouncilStartNew] = useState(0);
+  const [councilStreaming, setCouncilStreaming] = useState(false);
+  const [councilPreview, setCouncilPreview] = useState<Array<{ color: string; stops: { name: string; coords: [number, number] }[] }> | null>(null);
+
+  // ── line-editor state (declared before stationPopulations useMemo)
+  const [addStationToLine, setAddStationToLine] = useState<string | null>(null);
+  const [addPortalToLine, setAddPortalToLine] = useState<string | null>(null);
+  const [routes, setRoutes] = useState<Route[]>(() => [
+    ...ROUTES.filter((r) => r.type !== "bus"),
+  ]);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [pendingImportFile, setPendingImportFile] = useState<File | null>(null);
+  const [exportProgress, setExportProgress] = useState<number | null>(null);
+  const [showIEDropdown, setShowIEDropdown] = useState(false);
+  const ieDropdownRef = useRef<HTMLDivElement>(null);
+  const [showSettingsMenu, setShowSettingsMenu] = useState(false);
+  const settingsMenuRef = useRef<HTMLDivElement>(null);
+  const [advancedMode, setAdvancedMode] = useState(false);
+  const [experimentalFeatures, setExperimentalFeatures] = useState(false);
+  const [showGoTrain, setShowGoTrain] = useState(false);
+  const [showChangelog, setShowChangelog] = useState(false);
+  const [showFeedback, setShowFeedback] = useState(false);
+  const [showResetConfirm, setShowResetConfirm] = useState(false);
+  const [imperial, setImperial] = useState(false);
+  const [darkMode, setDarkMode] = useState<boolean>(() => {
+    if (typeof window === "undefined") return false;
+    const stored = localStorage.getItem("darkMode");
+    return stored !== null ? stored === "1" : window.matchMedia("(prefers-color-scheme: dark)").matches;
+  });
+  const [mapStyleMode, setMapStyleMode] = useState<"streets" | "dark" | "satellite" | "satellite-streets">(() => {
+    if (typeof window === "undefined") return "streets";
+    const s = localStorage.getItem("mapStyleMode");
+    return (s as "streets" | "dark" | "satellite" | "satellite-streets") ?? "streets";
+  });
+  const [showStylePicker, setShowStylePicker] = useState(false);
+  const [highContrast, setHighContrast] = useState(false);
+  const [validationResult, setValidationResult] = useState<{
+    result: import("~/lib/gtfs-validate").ValidationResult;
+    context: "export" | "import";
+  } | null>(null);
+
+  // Voronoi: assign each population point to its nearest station
+  // Cutoff: 5 km for subway/LRT, 1 km for bus
+  const stationPopulations = useMemo(() => {
+    if (popRawData.length === 0) return new Map<string, number>();
+    const allStops: { name: string; coords: [number, number]; maxKm: number }[] = [];
+    const seen = new Set<string>();
+    const cutoff = (type: Route["type"]) => (type === "bus" ? 1 : 5);
+    const addStop = (stop: { name: string; coords: [number, number] }, type: Route["type"]) => {
+      const key = `${stop.name}@${stop.coords[0]},${stop.coords[1]}`;
+      if (!seen.has(key)) { seen.add(key); allStops.push({ ...stop, maxKm: cutoff(type) }); }
+    };
+    for (const route of routes) for (const stop of route.stops) addStop(stop, route.type);
+    return computeStationPopulations(popRawData, allStops);
+  }, [popRawData, routes]);
+
+  const [hasBoundary, setHasBoundary] = useState(false);
+
+  const activeBusRoutes = useMemo<Route[]>(() => {
+    if (busDataMode === "archive" && archiveBusRoutes.length > 0) return archiveBusRoutes;
+    return BUS_ROUTES;
+  }, [busDataMode, archiveBusRoutes]);
+
+  const activeBusLineFeatures = useMemo<GeoJSON.Feature<GeoJSON.LineString>[]>(() => {
+    if (busDataMode === "archive" && archiveBusLineFeatures.length > 0) return archiveBusLineFeatures;
+    return buildBusLineFeaturesFromRoutes(BUS_ROUTES);
+  }, [busDataMode, archiveBusLineFeatures]);
+
+  const activeBusStopFeatures = useMemo<GeoJSON.Feature<GeoJSON.Point>[]>(() => {
+    if (busDataMode === "archive" && archiveBusStopFeatures.length > 0) return archiveBusStopFeatures;
+    return buildBusStopFeaturesFromRoutes(BUS_ROUTES);
+  }, [busDataMode, archiveBusStopFeatures]);
+  const [selectedNeighbourhoods, setSelectedNeighbourhoods] = useState<Set<string>>(new Set());
+  const [selectedStations, setSelectedStations] = useState<Set<string>>(new Set()); // "name::routeId"
+  const [focusedNeighbourhood, setFocusedNeighbourhood] = useState<{
+    id: string;
+    name: string;
+    lat: number;
+    lng: number;
+    geometry: GeoJSON.Geometry | null;
+    properties: Record<string, unknown> | null;
+  } | null>(null);
+  const [stationPopup, setStationPopup] = useState<{ name: string; routeId: string; x: number; y: number; coords: [number, number] } | null>(null);
+  const [showNewLineModal, setShowNewLineModal] = useState(false);
+  const [showCoverageZones, setShowCoverageZones] = useState(false);
+  const [showServiceHeatmap, setShowServiceHeatmap] = useState(false);
+  const [showLiveVehicles, setShowLiveVehicles] = useState(false);
+  const [vehiclesUpdatedAt, setVehiclesUpdatedAt] = useState<number | null>(null);
+  const [isochroneOrigin, setIsochroneOrigin] = useState<[number, number] | null>(null); // [lng, lat]
+  const [isochroneMinutes, setIsochroneMinutes] = useState(30);
+  const [isoMode, setIsoMode] = useState<"walking" | "cycling" | "driving">("walking");
+  const [simState, setSimState] = useState<{ hour: number; activeIds: string[] } | null>(null);
+  const [linesHeight, setLinesHeight] = useState(() =>
+    typeof window !== "undefined" ? Math.floor((window.innerHeight - 60) * 0.55) : 380
+  );
+  const linesHeightRef = useRef(linesHeight);
+  const [pickingIsochroneOrigin, setPickingIsochroneOrigin] = useState(false);
+  const [showCatchment, setShowCatchment] = useState(false);
+  const [catchmentRadius, setCatchmentRadius] = useState(800);
+  const [showDisruption, setShowDisruption] = useState(false);
+  const [disruptionRadius, setDisruptionRadius] = useState(200);
+  const [disruptionRouteId, setDisruptionRouteId] = useState("");
+  const [measureMode, setMeasureMode] = useState(false);
+  const [measurePoints, setMeasurePoints] = useState<[number, number][] | null>(null);
+  const [measureDistanceKm, setMeasureDistanceKm] = useState<number | null>(null);
+  const measureModeRef = useRef(false);
+  const measurePtsRef = useRef<[number, number][]>([]);
+  const [showGameMode, setShowGameMode] = useState(false);
+  const [snapProgress, setSnapProgress] = useState<{ routeId: string; pct: number } | null>(null);
+  const snapDebounceRef = useRef(new Map<string, ReturnType<typeof setTimeout>>());
+  const goShapesRef = useRef<Map<string, [number, number][]>>(new Map());
+  const applyGoShapes = (rs: Route[]) =>
+    rs.map((r) => r._variantId && goShapesRef.current.has(r._variantId) ? { ...r, shape: goShapesRef.current.get(r._variantId) } : r);
+  const shimmerAnimRef = useRef(new Map<string, number>());
+  const windingAnimRef = useRef(new Map<string, number>()); // tracks in-progress winding animation RAFs
+  const drawAnimRef = useRef(new Map<string, number>()); // tracks line draw-in animation RAFs
+  const startShimmerRef = useRef<(routeId: string) => void>(() => { });
+  const stopCounterRef = useRef(1);
+  const customLineCounterRef = useRef(1);
+  const historyRef = useRef<{ routes: Route[]; counter: number }[]>([]);
+  const redoStackRef = useRef<{ routes: Route[]; counter: number }[]>([]);
+  const [canUndo, setCanUndo] = useState(false);
+  const [canRedo, setCanRedo] = useState(false);
+  const [shareLinkCopied, setShareLinkCopied] = useState(false);
+
+  const neighbourhoodPaint = darkMode
+    ? {
+      fillColor: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        "#8b5cf6",
+        ["boolean", ["feature-state", "hovered"], false],
+        "#60a5fa",
+        "#64748b",
+      ],
+      fillOpacity: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        0.35,
+        ["boolean", ["feature-state", "hovered"], false],
+        0.12,
+        0.06,
+      ],
+      borderColor: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        "#c4b5fd",
+        ["boolean", ["feature-state", "hovered"], false],
+        "#93c5fd",
+        "#94a3b8",
+      ],
+      borderWidth: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        2.6,
+        ["boolean", ["feature-state", "hovered"], false],
+        1.5,
+        0.8,
+      ],
+      borderOpacity: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        1,
+        ["boolean", ["feature-state", "hovered"], false],
+        0.8,
+        0.45,
+      ],
+    }
+    : {
+      fillColor: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        "#6366f1",
+        ["boolean", ["feature-state", "hovered"], false],
+        "#60a5fa",
+        "#94a3b8",
+      ],
+      fillOpacity: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        0.28,
+        ["boolean", ["feature-state", "hovered"], false],
+        0.08,
+        0.02,
+      ],
+      borderColor: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        "#4f46e5",
+        ["boolean", ["feature-state", "hovered"], false],
+        "#3b82f6",
+        "#94a3b8",
+      ],
+      borderWidth: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        3,
+        ["boolean", ["feature-state", "hovered"], false],
+        1.4,
+        0.5,
+      ],
+      borderOpacity: [
+        "case",
+        ["boolean", ["feature-state", "selected"], false],
+        1,
+        ["boolean", ["feature-state", "hovered"], false],
+        0.85,
+        0.3,
+      ],
+    };
+  const pendingViewRef = useRef<{ center: [number, number]; zoom: number } | null>(null);
+
+  // ── Lines panel: collapsible sections + per-route visibility + timetable expand
+  const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({ bus: true });
+  const [hiddenRoutes, setHiddenRoutes] = useState<Set<string>>(new Set());
+
+
+  // Tracks the previous hiddenRoutes snapshot so the visibility effect only
+  // calls setLayoutProperty for routes whose state actually changed.
+  const prevHiddenRef = useRef<Set<string>>(new Set());
+
+  // Refs for use inside map event callbacks (avoid stale closure)
+  const pickingIsochroneOriginRef = useRef(false);
+  const drawModeRef = useRef<DrawMode>("normal");
+  const selectedNeighbourhoodsRef = useRef<Set<string>>(new Set());
+  const selectedStationsRef = useRef<Set<string>>(new Set());
+  const addStationToLineRef = useRef<string | null>(null);
+  const addPortalToLineRef = useRef<string | null>(null);
+  const triggerAutoSnapRef = useRef<(routeId: string) => void>(() => { });
+  const routesRef = useRef<Route[]>([]);
+  const activeBusRoutesRef = useRef<Route[]>(BUS_ROUTES);
+  // Precomputed stop-dot layer IDs for click-hit-testing — avoids scanning
+  // getStyle().layers (1000+ entries) on every map click. Updated when custom
+  // lines are added/removed.
+  const stopDotLayerIdsRef = useRef<string[]>(["bus-stops-dot"]);
+  // Blocks neighbourhood clicks for one tick after a polygon is completed,
+  // preventing the closing double-click from immediately selecting a neighbourhood.
+  const justCompletedBoundaryRef = useRef(false);
+  // Cache for the full neighbourhood GeoJSON (needed for geometry lookups on click)
+  const neighbourhoodsGeoJSONRef = useRef<GeoJSON.FeatureCollection | null>(null);
+  const didDragStopRef = useRef(false); // suppresses click after a drag
+  const stationPopupRef = useRef<typeof stationPopup>(null);
+  const shimmerRafRef = useRef<number | null>(null);
+  const toolAnimRafsRef = useRef<Map<string, number>>(new Map());
+  const toolAnimTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
+  const toolAnimFeaturesRef = useRef<GeoJSON.Feature[]>([]);
+  // Direct callback ref — called synchronously on each SSE event, bypassing React batching
+  const onToolCallRef = useRef<(evt: ToolCallEvent) => void>(() => { /* set below */ });
+  const councilHasRunRef = useRef(false);
+
+  useEffect(() => {
+    councilHasRunRef.current = councilHasRun;
+  }, [councilHasRun]);
+
+  useEffect(() => {
+    drawModeRef.current = drawMode;
+  }, [drawMode]);
+
+  useEffect(() => {
+    pickingIsochroneOriginRef.current = pickingIsochroneOrigin;
+    const canvas = mapRef.current?.getCanvas();
+    if (canvas) canvas.style.cursor = pickingIsochroneOrigin ? "crosshair" : "";
+  }, [pickingIsochroneOrigin]);
+
+  useEffect(() => {
+    selectedNeighbourhoodsRef.current = selectedNeighbourhoods;
+  }, [selectedNeighbourhoods]);
+
+  useEffect(() => {
+    selectedStationsRef.current = selectedStations;
+  }, [selectedStations]);
+
+  // Update map highlight layers whenever selectedStations changes
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    routesRef.current.forEach((route) => {
+      const layerId = `stops-selected-${route.id}`;
+      if (!map.getLayer(layerId)) return;
+      const names = [...selectedStations]
+        .filter((k) => k.endsWith(`::${route.id}`))
+        .map((k) => k.split("::")[0]!);
+      map.setFilter(
+        layerId,
+        names.length > 0
+          ? ["in", ["get", "name"], ["literal", names]]
+          : ["==", ["get", "name"], "__none__"],
+      );
+    });
+  }, [selectedStations, mapLoaded]);
+
+  useEffect(() => {
+    addStationToLineRef.current = addStationToLine;
+  }, [addStationToLine]);
+
+  useEffect(() => {
+    addPortalToLineRef.current = addPortalToLine;
+  }, [addPortalToLine]);
+
+  useEffect(() => {
+    activeBusRoutesRef.current = activeBusRoutes;
+  }, [activeBusRoutes]);
+
+  useEffect(() => {
+    routesRef.current = routes;
+    stopDotLayerIdsRef.current = [
+      "bus-stops-dot",
+      ...routes.map((r) => `stops-dot-${r.id}`),
+    ];
+    // Update map sources for any routes whose stops changed
+    const map = mapRef.current;
+    if (map) {
+      for (const route of routes) {
+        if (map.getSource(`route-${route.id}`)) {
+          const allStops = route.stops;
+          // Don't overwrite the route line source while a winding animation owns it
+          if (!windingAnimRef.current.has(route.id)) {
+            (map.getSource(`route-${route.id}`) as mapboxgl.GeoJSONSource).setData(
+              allStops.length >= 2 ? routeToGeoJSON(route) : { type: "FeatureCollection", features: [] }
+            );
+          }
+          (map.getSource(`stops-${route.id}`) as mapboxgl.GeoJSONSource).setData(stopsToGeoJSON({ ...route, stops: allStops }));
+          if (map.getSource(`portals-${route.id}`)) {
+            (map.getSource(`portals-${route.id}`) as mapboxgl.GeoJSONSource).setData(portalsToGeoJSON(route));
+          }
+          if (map.getSource(`underground-${route.id}`)) {
+            (map.getSource(`underground-${route.id}`) as mapboxgl.GeoJSONSource).setData(undergroundToGeoJSON(route));
+          }
+        }
+      }
+    }
+  }, [routes, useImportedMetro]);
+
+  useEffect(() => {
+    stationPopupRef.current = stationPopup;
+  }, [stationPopup]);
+
+  // ── Unsaved-changes guard ─────────────────────────────────────────────────
+  const DEFAULT_ROUTE_IDS = new Set([...ROUTES, ...GO_TRAIN_ROUTES].map((r) => r.id));
+  const hasUnsaved = routes.some((r) => !DEFAULT_ROUTE_IDS.has(r.id));
+
+  // Native browser dialog on tab close / refresh
+  useEffect(() => {
+    if (!hasUnsaved) return;
+    const handler = (e: BeforeUnloadEvent) => { e.preventDefault(); };
+    window.addEventListener("beforeunload", handler);
+    return () => window.removeEventListener("beforeunload", handler);
+  }, [hasUnsaved]);
+
+  // Dark mode — sync to <html> class and persist
+  const darkModeMapRef = useRef(true); // skip first map style switch (map not ready yet)
+  useEffect(() => {
+    document.documentElement.classList.toggle("dark", darkMode);
+    localStorage.setItem("darkMode", darkMode ? "1" : "0");
+  }, [darkMode]);
+
+  // High contrast — sync to <html> class and persist
+  useEffect(() => {
+    document.documentElement.classList.toggle("hc", highContrast);
+    localStorage.setItem("highContrast", highContrast ? "1" : "0");
+  }, [highContrast]);
+  const getMapboxStyle = (mode: typeof mapStyleMode) => {
+    switch (mode) {
+      case "streets": return "mapbox://styles/mapbox/streets-v12";
+      case "dark": return "mapbox://styles/mapbox/dark-v11";
+      case "satellite": return "mapbox://styles/mapbox/satellite-v9";
+      case "satellite-streets": return "mapbox://styles/mapbox/satellite-streets-v12";
+    }
+  };
+
+  useEffect(() => {
+    if (darkModeMapRef.current) { darkModeMapRef.current = false; return; }
+    const map = mapRef.current;
+    if (!map) return;
+    const style = getMapboxStyle(mapStyleMode);
+    setMapLoaded(false);
+    map.setStyle(style);
+    map.once("style.load", () => setMapLoaded(true));
+    localStorage.setItem("mapStyleMode", mapStyleMode);
+    // Keep darkMode in sync so UI classes stay correct
+    setDarkMode(mapStyleMode === "dark");
+  }, [mapStyleMode]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // darkMode effect now only syncs HTML class + localStorage.
+  // Map style is fully controlled by mapStyleMode effect above.
+
+  // Decode shareable URL hash on mount
+  useEffect(() => {
+    const hash = window.location.hash;
+    if (!hash.startsWith("#plan=")) return;
+    void decompressFromBase64(hash.slice(6)).then((json) => {
+      try {
+        const state = JSON.parse(json) as { routes?: Route[]; hiddenRoutes?: string[]; center?: [number, number]; zoom?: number };
+        if (Array.isArray(state.routes)) { setRoutes(state.routes); routesRef.current = state.routes; }
+        if (Array.isArray(state.hiddenRoutes)) setHiddenRoutes(new Set(state.hiddenRoutes));
+        if (state.center && state.zoom) pendingViewRef.current = { center: state.center, zoom: state.zoom };
+      } catch { /* malformed hash — ignore */ }
+    });
+  }, []);
+
+  // Apply pending viewport from URL hash once map is ready
+  useEffect(() => {
+    if (!mapLoaded || !pendingViewRef.current) return;
+    const { center, zoom } = pendingViewRef.current;
+    pendingViewRef.current = null;
+    mapRef.current?.flyTo({ center, zoom, duration: 0 });
+  }, [mapLoaded]);
+
+  // Restore toggles from localStorage after mount (avoids SSR/client hydration mismatch)
+  useEffect(() => {
+    const get = (k: string) => localStorage.getItem(k) === "1";
+    setShowHeatmap(get("t_showHeatmap"));
+    setShowTraffic(get("t_showTraffic"));
+    setAdvancedMode(get("t_advancedMode"));
+    setExperimentalFeatures(get("t_experimentalFeatures"));
+    setImperial(get("t_imperial"));
+    setShowCoverageZones(get("t_showCoverageZones"));
+    setShowServiceHeatmap(get("t_showServiceHeatmap"));
+    // darkMode is already initialized from localStorage via useState initializer
+    setHighContrast(get("highContrast"));
+  }, []);
+
+  // Persist toggles to localStorage
+  useEffect(() => { localStorage.setItem("t_showHeatmap", showHeatmap ? "1" : "0"); }, [showHeatmap]);
+  useEffect(() => { localStorage.setItem("t_showTraffic", showTraffic ? "1" : "0"); }, [showTraffic]);
+  useEffect(() => { localStorage.setItem("t_experimentalFeatures", experimentalFeatures ? "1" : "0"); }, [experimentalFeatures]);
+  useEffect(() => { localStorage.setItem("t_advancedMode", advancedMode ? "1" : "0"); }, [advancedMode]);
+  useEffect(() => { localStorage.setItem("t_imperial", imperial ? "1" : "0"); }, [imperial]);
+  useEffect(() => { localStorage.setItem("t_showCoverageZones", showCoverageZones ? "1" : "0"); }, [showCoverageZones]);
+  useEffect(() => { localStorage.setItem("t_showServiceHeatmap", showServiceHeatmap ? "1" : "0"); }, [showServiceHeatmap]);
+
+  // Simulation — dim inactive routes on map
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    for (const route of routes) {
+      const isActive = !simState || simState.activeIds.includes(route.id);
+      const bus = route.type === "bus";
+      if (map.getLayer(`route-line-${route.id}`))
+        map.setPaintProperty(`route-line-${route.id}`, "line-opacity", isActive ? (bus ? 0.7 : 1) : 0.06);
+      if (map.getLayer(`stops-dot-${route.id}`))
+        map.setPaintProperty(`stops-dot-${route.id}`, "circle-opacity", isActive ? (bus ? 0.6 : 0.9) : 0.04);
+    }
+  }, [simState, routes, mapLoaded]);
+
+  // GO train toggle — add or remove GO routes (and their map layers)
+  const goTrainMountRef = useRef(true);
+  useEffect(() => {
+    if (goTrainMountRef.current) { goTrainMountRef.current = false; return; }
+    const GO_IDS = new Set(GO_TRAIN_ROUTES.map((r) => r.id));
+    if (showGoTrain) {
+      setRoutes((prev) => {
+        const hasGo = prev.some((r) => GO_IDS.has(r.id));
+        if (hasGo) return prev;
+        return [...prev, ...applyGoShapes([...GO_TRAIN_ROUTES])];
+      });
+    } else {
+      const map = mapRef.current;
+      if (map) {
+        GO_TRAIN_ROUTES.forEach((r) => {
+          [`route-shadow-${r.id}`, `route-outline-${r.id}`, `route-line-${r.id}`, `route-shimmer-${r.id}`, `stops-ring-${r.id}`, `stops-selected-${r.id}`, `stops-dot-${r.id}`, `underground-line-${r.id}`, `portals-dot-${r.id}`]
+            .forEach((id) => { if (map.getLayer(id)) map.removeLayer(id); });
+          [`route-${r.id}`, `stops-${r.id}`, `underground-${r.id}`, `portals-${r.id}`]
+            .forEach((id) => { if (map.getSource(id)) map.removeSource(id); });
+        });
+      }
+      setRoutes((prev) => prev.filter((r) => !GO_IDS.has(r.id)));
+    }
+  }, [showGoTrain]);
+
+  // Close the settings menu when clicking outside it
+  useEffect(() => {
+    if (!showSettingsMenu) return;
+    function onOutsideClick(e: MouseEvent) {
+      if (settingsMenuRef.current && !settingsMenuRef.current.contains(e.target as Node)) {
+        setShowSettingsMenu(false);
+      }
+    }
+    document.addEventListener("mousedown", onOutsideClick);
+    return () => document.removeEventListener("mousedown", onOutsideClick);
+  }, [showSettingsMenu]);
+
+  // Close the I/E dropdown when clicking outside it
+  useEffect(() => {
+    if (!showIEDropdown) return;
+    function onOutsideClick(e: MouseEvent) {
+      if (ieDropdownRef.current && !ieDropdownRef.current.contains(e.target as Node)) {
+        setShowIEDropdown(false);
+      }
+    }
+    document.addEventListener("mousedown", onOutsideClick);
+    return () => document.removeEventListener("mousedown", onOutsideClick);
+  }, [showIEDropdown]);
+
+  async function handleGenerateRoute() {
+    if (isGenerating) return;
+    setIsGenerating(true);
+    setGeneratedRoute(null);
+    setDisabledStops(new Set());
+
+    const draftStops: PlanningStop[] = [];
+
+    // One stop per selected neighbourhood at its bbox centroid
+    const geoJSON = neighbourhoodsGeoJSONRef.current;
+    if (geoJSON) {
+      for (const id of selectedNeighbourhoodsRef.current) {
+        const feat = geoJSON.features.find((f) => f.properties?.AREA_SHORT_CODE === id);
+        if (!feat?.geometry) continue;
+        const [minX, minY, maxX, maxY] = geomBBox(feat.geometry);
+        const name = (feat.properties?.AREA_NAME as string | undefined) ?? id;
+        draftStops.push({
+          name,
+          coords: [(minX + maxX) / 2, (minY + maxY) / 2],
+          source: "neighbourhood",
+        });
+      }
+    }
+
+    // One stop per selected station (use existing coords)
+    for (const key of selectedStationsRef.current) {
+      const [stationName, routeId] = key.split("::");
+      if (!stationName || !routeId) continue;
+      const route = routesRef.current.find((r) => r.id === routeId);
+      const found = route?.stops.find((s) => s.name === stationName);
+      if (found) draftStops.push({ name: found.name, coords: found.coords, source: "station" });
+    }
+
+    // If a boundary was drawn, add its centroid as a waypoint stop
+    const draw = drawRef.current;
+    if (draw && hasBoundary) {
+      const features = draw.getAll().features;
+      const poly = features[0];
+      if (poly?.geometry) {
+        const [minX, minY, maxX, maxY] = geomBBox(poly.geometry as GeoJSON.Geometry);
+        draftStops.push({
+          name: "Selected Area",
+          coords: [(minX + maxX) / 2, (minY + maxY) / 2],
+          source: "boundary",
+        });
+      }
+    }
+
+    if (draftStops.length < 2) { setIsGenerating(false); return; }
+
+    // Pull generated neighbourhood points toward nearby existing network vertices,
+    // then order all stops along the best surrounding corridor.
+    const snappedStops = draftStops.map((stop) =>
+      stop.source === "neighbourhood"
+        ? { ...stop, coords: snapToNearbyRouteVertex(stop.coords, routesRef.current) }
+        : stop,
+    );
+
+    const orderedStops = orderPlanningStopsByNetwork(snappedStops, routesRef.current);
+    const deduped: { name: string; coords: [number, number] }[] = [];
+    const seen = new Set<string>();
+    for (const stop of orderedStops) {
+      const key = `${stop.name}|${stop.coords[0].toFixed(6)},${stop.coords[1].toFixed(6)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      deduped.push({ name: stop.name, coords: stop.coords });
+    }
+
+    if (deduped.length < 2) { setIsGenerating(false); return; }
+    const stops = deduped;
+
+    // Population within 2 km of each generated stop (from loaded census data)
+    const stopPopulations = stops.map((stop) => ({
+      name: stop.name,
+      pop: popRawData.reduce((sum, row) =>
+        haversineKm(stop.coords, [row.longitude, row.latitude]) <= 2 ? sum + row.population : sum, 0),
+    }));
+
+    // Total route length in km
+    const routeLengthKm = stops.slice(1).reduce(
+      (sum, s, i) => sum + haversineKm(stops[i]!.coords, s.coords), 0
+    );
+
+    // Neighbourhood names for context
+    const neighbourhoodNames = [...selectedNeighbourhoodsRef.current].map((id) => {
+      const feat = neighbourhoodsGeoJSONRef.current?.features.find(
+        (f) => f.properties?.AREA_SHORT_CODE === id
+      );
+      return (feat?.properties?.AREA_NAME as string | undefined) ?? id;
+    });
+
+    const stopList = stops.map((s) => s.name).join(" → ");
+    const popLines = stopPopulations
+      .map((s) => `  - ${s.name}: ~${(Math.round(s.pop / 100) * 100).toLocaleString()} residents`)
+      .join("\n");
+
+    const totalBoardings = stopPopulations.reduce((sum, s) => sum + (s.pop > 0 ? Math.round(s.pop * 0.12) : 0), 0);
+    const totalPeopleServed = stopPopulations.reduce((sum, s) => sum + s.pop, 0);
+    const costModel = estimateCostModel("subway", routeLengthKm, stops.length);
+    const baseMinutesSaved = Math.max(8, Math.round(routeLengthKm * 1.5));
+    const annualSavingsRupees = Math.round(baseMinutesSaved * Math.max(totalBoardings, 25_000) * 365 * 1.5);
+
+    const message = [
+      `Analyze this proposed Bangalore metro route and produce realistic planning estimates.`,
+      `Route: ${stopList}`,
+      `Total length: ${routeLengthKm.toFixed(1)} km | Stations: ${stops.length}`,
+      `Mode: Subway`,
+      neighbourhoodNames.length > 0 ? `Neighbourhoods served: ${neighbourhoodNames.join(", ")}` : null,
+      `Population within 800m of each station:\n${popLines}`,
+      `Total catchment population (residents within 800m of all stations combined): ~${totalPeopleServed.toLocaleString()}`,
+      `Costing baseline (INR): ${costModel.perKmCrores} crores/km + ${costModel.stationCrores} crores/station + fixed ${costModel.fixedCrores} crores = ${costModel.totalCrores.toLocaleString("en-IN")} crores total.`,
+      `Use this baseline and keep capital cost within +/-15% unless you justify why in description.`,
+      `\nReturn ONLY this JSON (no markdown, no extra text):\n{"description":"<2 sentences about route purpose and who it serves>","costCrores":<number>,"cost":"<e.g. ₹8,400 Crores>","timeline":"<e.g. 7 years>","costedTimeline":"<e.g. 2032>","minutesSaved":<number>,"dollarsSaved":"<e.g. ₹2.1 Crores/yr>","savingsCroresPerYear":<number>,"percentageChance":<0-100>,"prNightmareScore":<0-10>,"peopleServed":<number of residents who gain metro access>,"dailyRidership":<estimated daily boardings across whole route>}`,
+    ].filter(Boolean).join("\n");
+
+    // Defaults in case AI call fails
+    let description = `Connects ${stopList}`;
+    let stats: GeneratedRoute["stats"] = {
+      cost: formatInrCrores(costModel.totalCrores), timeline: "7 years", costedTimeline: "2032",
+      minutesSaved: baseMinutesSaved, dollarsSaved: formatInrAnnual(annualSavingsRupees), percentageChance: 68, prNightmareScore: 3,
+      peopleServed: totalPeopleServed > 0 ? totalPeopleServed : undefined,
+      dailyRidership: totalBoardings > 0 ? totalBoardings : undefined,
+    };
+
+    try {
+      const res = await fetch("/api/openrouter/message", {
+        method: "POST",
+        body: JSON.stringify({ message }),
+        headers: { "Content-Type": "application/json" },
+      });
+      if (res.ok) {
+        const data = await res.json() as { response: string };
+      const raw = data.response.trim().replace(/^```[a-z]*\n?/, "").replace(/\n?```$/, "").trim();
+      const ai = JSON.parse(raw) as Partial<GeneratedRoute["stats"] & { description: string; costCrores: number; savingsCroresPerYear: number }>;
+      if (ai.description) description = ai.description;
+      const aiCostCrores = typeof ai.costCrores === "number" && Number.isFinite(ai.costCrores) ? ai.costCrores : null;
+      const aiSavingsRupees = typeof ai.savingsCroresPerYear === "number" && Number.isFinite(ai.savingsCroresPerYear)
+        ? ai.savingsCroresPerYear * 10_000_000
+        : annualSavingsRupees;
+      stats = {
+        cost: normalizeInrCost(aiCostCrores !== null ? formatInrCrores(aiCostCrores) : ai.cost, costModel.totalCrores),
+        timeline: ai.timeline ?? stats.timeline,
+        costedTimeline: ai.costedTimeline ?? stats.costedTimeline,
+        minutesSaved: ai.minutesSaved ?? stats.minutesSaved,
+        dollarsSaved: normalizeInrAnnualSavings(ai.dollarsSaved, aiSavingsRupees),
+        percentageChance: ai.percentageChance ?? stats.percentageChance,
+        prNightmareScore: ai.prNightmareScore ?? stats.prNightmareScore,
+        peopleServed: ai.peopleServed ?? stats.peopleServed,
+        dailyRidership: ai.dailyRidership ?? stats.dailyRidership,
+      };
+    }
+    } catch { /* fall back to defaults */ }
+
+  setGeneratedRoute({
+    id: `generated-${Date.now()}`,
+    name: "Optimized Route",
+    shortName: "OPT",
+    color: "#e63946",
+    textColor: "#ffffff",
+    type: "subway",
+    description,
+    frequency: "Every 5 min",
+    servicePattern: { headwayMinutes: 5, startHour: 6, endHour: 23, days: ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"] },
+    stops,
+    stats,
+  });
+  setIsGenerating(false);
+  handleClearAll();
+}
+
+function distToSegmentKm(p: [number, number], a: [number, number], b: [number, number]): number {
+  const dx = b[0] - a[0], dy = b[1] - a[1];
+  const len2 = dx * dx + dy * dy;
+  if (len2 === 0) return haversineKm(p, a);
+  const t = Math.max(0, Math.min(1, ((p[0] - a[0]) * dx + (p[1] - a[1]) * dy) / len2));
+  return haversineKm(p, [a[0] + t * dx, a[1] + t * dy] as [number, number]);
+}
+
+function bestInsertIndex(coords: [number, number], stops: { name: string; coords: [number, number] }[]): number {
+  if (stops.length === 0) return 0;
+  if (stops.length === 1) return 1; // just append for a single existing stop
+  // Default: append after last
+  let bestIdx = stops.length;
+  let bestDist = haversineKm(coords, stops[stops.length - 1]!.coords);
+  // Prepend before first
+  const dFirst = haversineKm(coords, stops[0]!.coords);
+  if (dFirst < bestDist) { bestDist = dFirst; bestIdx = 0; }
+  // Insert between segments
+  for (let i = 0; i < stops.length - 1; i++) {
+    const d = distToSegmentKm(coords, stops[i]!.coords, stops[i + 1]!.coords);
+    if (d < bestDist) { bestDist = d; bestIdx = i + 1; }
+  }
+  return bestIdx;
+}
+
+async function reverseGeocodeStation(lng: number, lat: number): Promise<string | null> {
+  if (!TOKEN) return null;
+  try {
+    const resp = await fetch(
+      `https://api.mapbox.com/geocoding/v5/mapbox.places/${lng},${lat}.json?types=address,poi&limit=1&language=en&access_token=${TOKEN}`
+    );
+    if (!resp.ok) return null;
+    const data = await resp.json() as { features: Array<{ text: string; place_name: string }> };
+    const feature = data.features[0];
+    if (!feature) return null;
+    const street = (feature.place_name.split(",")[0] ?? feature.text).trim().replace(/^\d+\s+/, "");
+    return street || null;
+  } catch { return null; }
+}
+
+function captureCurrentState() {
+  return {
+    routes: [...routesRef.current],
+    counter: stopCounterRef.current,
+  };
+}
+
+function applyHistoryState(state: { routes: Route[]; counter: number }) {
+  stopCounterRef.current = state.counter;
+  routesRef.current = state.routes;
+  setRoutes(state.routes);
+}
+
+function handleUndo() {
+  const prev = historyRef.current.pop();
+  if (prev === undefined) return;
+  redoStackRef.current.push(captureCurrentState());
+  applyHistoryState(prev);
+  setCanUndo(historyRef.current.length > 0);
+  setCanRedo(true);
+}
+
+function handleRedo() {
+  const next = redoStackRef.current.pop();
+  if (next === undefined) return;
+  historyRef.current.push(captureCurrentState());
+  applyHistoryState(next);
+  setCanUndo(true);
+  setCanRedo(redoStackRef.current.length > 0);
+}
+
+function snapshotHistory() {
+  historyRef.current.push({
+    routes: [...routesRef.current],
+    counter: stopCounterRef.current,
+  });
+  redoStackRef.current = [];
+  setCanUndo(true);
+  setCanRedo(false);
+}
+
+function handleViewCouncil() {
+  setCouncilStartNew(0); // 0 = don't start new, just open existing
+  setCouncilOpen(true);
+}
+
+function handleStartCouncil() {
+  if (councilOpen || councilStreaming) return;
+  setCouncilStartNew((prev) => prev + 1);
+  setCouncilOpen(true);
+}
+
+function getCurrentPlanningAnchor(): [number, number] {
+  const points: [number, number][] = [];
+
+  const geoJSON = neighbourhoodsGeoJSONRef.current;
+  if (geoJSON) {
+    for (const id of selectedNeighbourhoodsRef.current) {
+      const feat = geoJSON.features.find((f) => f.properties?.AREA_SHORT_CODE === id);
+      if (!feat?.geometry) continue;
+      const [minX, minY, maxX, maxY] = geomBBox(feat.geometry);
+      points.push([(minX + maxX) / 2, (minY + maxY) / 2]);
+    }
+  }
+
+  for (const key of selectedStationsRef.current) {
+    const [stationName, routeId] = key.split("::");
+    if (!stationName || !routeId) continue;
+    const route = routesRef.current.find((r) => r.id === routeId);
+    const found = route?.stops.find((s) => s.name === stationName);
+    if (found) points.push(found.coords);
+  }
+
+  if (points.length === 0) {
+    const center = mapRef.current?.getCenter();
+    if (center) return [center.lng, center.lat];
+    return BENGALURU_CENTER;
+  }
+
+  const lon = points.reduce((sum, p) => sum + p[0], 0) / points.length;
+  const lat = points.reduce((sum, p) => sum + p[1], 0) / points.length;
+  return [lon, lat];
+}
+
+function getSelectedNeighbourhoodAnchors(): Array<{ name: string; coords: [number, number] }> {
+  const anchors: Array<{ name: string; coords: [number, number] }> = [];
+  const geoJSON = neighbourhoodsGeoJSONRef.current;
+  if (!geoJSON) return anchors;
+
+  for (const id of selectedNeighbourhoodsRef.current) {
+    const feat = geoJSON.features.find((f) => f.properties?.AREA_SHORT_CODE === id);
+    if (!feat?.geometry) continue;
+    const [minX, minY, maxX, maxY] = geomBBox(feat.geometry);
+    const name = (feat.properties?.AREA_NAME as string | undefined) ?? id;
+    anchors.push({ name, coords: [(minX + maxX) / 2, (minY + maxY) / 2] });
+  }
+
+  return anchors;
+}
+
+function getSelectedStationAnchors(): Array<{ name: string; coords: [number, number] }> {
+  const anchors: Array<{ name: string; coords: [number, number] }> = [];
+  for (const key of selectedStationsRef.current) {
+    const [stationName, routeId] = key.split("::");
+    if (!stationName || !routeId) continue;
+    const route = routesRef.current.find((r) => r.id === routeId);
+    const stop = route?.stops.find((s) => s.name === stationName);
+    if (!stop) continue;
+    anchors.push({ name: stationName, coords: stop.coords });
+  }
+  return anchors;
+}
+
+function minDistanceToAnchorsKm(
+  point: [number, number],
+  anchors: Array<{ name: string; coords: [number, number] }>,
+): number {
+  if (anchors.length === 0) return Infinity;
+  let best = Infinity;
+  for (const anchor of anchors) {
+    const d = haversineKm(point, anchor.coords);
+    if (d < best) best = d;
+  }
+  return best;
+}
+
+function enforceSelectionCoverage(stops: { name: string; coords: [number, number] }[]): { name: string; coords: [number, number] }[] {
+  if (stops.length === 0) return stops;
+
+  const anchors = getSelectedNeighbourhoodAnchors();
+  if (anchors.length === 0) return stops;
+
+  const withCoverage = [...stops];
+
+  for (const anchor of anchors) {
+    const bestDistKm = withCoverage.reduce(
+      (best, stop) => Math.min(best, haversineKm(anchor.coords, stop.coords)),
+      Infinity,
+    );
+    if (bestDistKm <= 1.8) continue;
+
+    const snapped = snapToNearbyRouteVertex(anchor.coords, routesRef.current, 0.6);
+    withCoverage.push({ name: anchor.name, coords: snapped });
+  }
+
+  const planningStops: PlanningStop[] = withCoverage.map((s) => ({
+    name: s.name,
+    coords: s.coords,
+    source: "neighbourhood",
+  }));
+
+  const ordered = orderPlanningStopsByNetwork(planningStops, routesRef.current)
+    .map((s) => ({ name: s.name, coords: s.coords }));
+
+  const deduped: { name: string; coords: [number, number] }[] = [];
+  for (const stop of ordered) {
+    const tooClose = deduped.some((existing) => haversineKm(existing.coords, stop.coords) < 0.2);
+    if (!tooClose) deduped.push(stop);
+  }
+
+  for (const anchor of anchors) {
+    const covered = deduped.some((stop) => haversineKm(anchor.coords, stop.coords) <= 1.8);
+    if (!covered) deduped.push({ name: anchor.name, coords: anchor.coords });
+  }
+
+  return deduped;
+}
+
+function routeLengthKm(stops: { name: string; coords: [number, number] }[]): number {
+  let total = 0;
+  for (let i = 1; i < stops.length; i++) {
+    total += haversineKm(stops[i - 1]!.coords, stops[i]!.coords);
+  }
+  return total;
+}
+
+function anchorsCoveredByStops(
+  stops: { name: string; coords: [number, number] }[],
+  anchors: Array<{ name: string; coords: [number, number] }>,
+  maxDistKm = 1.8,
+): boolean {
+  return anchors.every((anchor) =>
+    stops.some((stop) => haversineKm(anchor.coords, stop.coords) <= maxDistKm),
+  );
+}
+
+function stopCatchmentPopulation(stop: { name: string; coords: [number, number] }): number {
+  return popRawData.reduce((sum, row) =>
+    haversineKm(stop.coords, [row.longitude, row.latitude]) <= 1.2 ? sum + row.population : sum,
+  0);
+}
+
+function optimizeStopsForCostAndDemand(
+  stops: { name: string; coords: [number, number] }[],
+): { name: string; coords: [number, number] }[] {
+  if (stops.length <= 2) return stops;
+
+  const anchors = getSelectedNeighbourhoodAnchors();
+  let current = [...stops];
+
+  while (current.length > 3) {
+    const currentLen = routeLengthKm(current);
+    let bestIdx = -1;
+    let bestSavings = 0;
+
+    for (let i = 1; i < current.length - 1; i++) {
+      const candidate = current.filter((_, idx) => idx !== i);
+      if (anchors.length > 0 && !anchorsCoveredByStops(candidate, anchors)) continue;
+
+      const newLen = routeLengthKm(candidate);
+      const savings = currentLen - newLen;
+      if (savings < 0.35) continue;
+
+      const demand = popRawData.length > 0 ? stopCatchmentPopulation(current[i]!) : 0;
+      if (popRawData.length > 0 && demand >= 85_000) continue;
+
+      if (savings > bestSavings) {
+        bestSavings = savings;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx < 0) break;
+    current = current.filter((_, idx) => idx !== bestIdx);
+  }
+
+  return current;
+}
+
+function pruneOffTargetStops(
+  stops: { name: string; coords: [number, number] }[],
+): { name: string; coords: [number, number] }[] {
+  if (stops.length <= 3) return stops;
+
+  const neighbourhoodAnchors = getSelectedNeighbourhoodAnchors();
+  const stationAnchors = getSelectedStationAnchors();
+  const allAnchors = [...neighbourhoodAnchors, ...stationAnchors];
+  if (allAnchors.length === 0) return stops;
+
+  let current = [...stops];
+  while (current.length > 3) {
+    const currentLen = routeLengthKm(current);
+    let bestIdx = -1;
+    let bestScore = 0;
+
+    for (let i = 1; i < current.length - 1; i++) {
+      const stop = current[i]!;
+      const anchorDist = minDistanceToAnchorsKm(stop.coords, allAnchors);
+      if (anchorDist <= 2.4) continue;
+
+      const candidate = current.filter((_, idx) => idx !== i);
+      if (neighbourhoodAnchors.length > 0 && !anchorsCoveredByStops(candidate, neighbourhoodAnchors)) continue;
+
+      const savings = currentLen - routeLengthKm(candidate);
+      if (savings < 0.15) continue;
+
+      const demand = popRawData.length > 0 ? stopCatchmentPopulation(stop) : 0;
+      if (popRawData.length > 0 && demand >= 120_000) continue;
+
+      const score = savings + Math.min(anchorDist, 6) * 0.05;
+      if (score > bestScore) {
+        bestScore = score;
+        bestIdx = i;
+      }
+    }
+
+    if (bestIdx < 0) break;
+    current = current.filter((_, idx) => idx !== bestIdx);
+  }
+
+  return current;
+}
+
+function handleSetDrawMode(mode: DrawMode) {
+  const draw = drawRef.current;
+  const map = mapRef.current;
+  if (!draw) return;
+  if (mode === drawMode) return; // clicking the active mode button does nothing
+  setDrawMode(mode);
+  drawModeRef.current = mode;
+  if (map) map.getCanvas().style.cursor = "";
+  if (mode === "boundary") {
+    // Clear neighbourhood selection when entering draw mode
+    if (map && mapLoaded) {
+      selectedNeighbourhoodsRef.current.forEach((id) => {
+        map.setFeatureState({ source: "neighbourhoods", id }, { selected: false });
+      });
+    }
+    setSelectedNeighbourhoods(new Set());
+    selectedNeighbourhoodsRef.current = new Set();
+    draw.changeMode("draw_polygon");
+  } else if (mode === "select") {
+    // Exit line-edit mode when entering neighbourhood-select mode
+    setAddStationToLine(null);
+    addStationToLineRef.current = null;
+    // Clear any drawn boundary when entering neighbourhood-select mode
+    draw.deleteAll();
+    setHasBoundary(false);
+    draw.changeMode("simple_select");
+  } else {
+    // "normal" — cancel any in-progress draw and return to view mode
+    draw.changeMode("simple_select");
+    if (map && mapLoaded) {
+      selectedNeighbourhoodsRef.current.forEach((id) => {
+        map.setFeatureState({ source: "neighbourhoods", id }, { selected: false });
+      });
+    }
+    setSelectedNeighbourhoods(new Set());
+    selectedNeighbourhoodsRef.current = new Set();
+    setSelectedStations(new Set());
+    selectedStationsRef.current = new Set();
+  }
+}
+
+function handleClearAll() {
+  const draw = drawRef.current;
+  const map = mapRef.current;
+  if (draw) {
+    draw.deleteAll();
+    setHasBoundary(false);
+    draw.changeMode("simple_select");
+  }
+  if (map && mapLoaded) {
+    selectedNeighbourhoodsRef.current.forEach((id) => {
+      map.setFeatureState({ source: "neighbourhoods", id }, { selected: false });
+    });
+  }
+  setSelectedNeighbourhoods(new Set());
+  setSelectedStations(new Set());
+  selectedStationsRef.current = new Set();
+  setDrawMode("normal");
+  drawModeRef.current = "normal";
+}
+
+async function handleSnapToRoads(route: Route) {
+  const { snapToRoads } = await import("~/lib/road-snap");
+  const shape = await snapToRoads(route.stops, TOKEN);
+  setRoutes((prev) =>
+    prev.map((r) => r.id === route.id ? { ...r, shape } : r),
+  );
+}
+
+function startShimmer(routeId: string) {
+  const existing = shimmerAnimRef.current.get(routeId);
+  if (existing !== undefined) cancelAnimationFrame(existing);
+  const map = mapRef.current;
+  // Use a dedicated shimmer overlay layer so the base line is never dimmed
+  if (!map?.getLayer(`route-shimmer-${routeId}`)) return;
+  const loop = (now: number) => {
+    const opacity = 0.25 * ((Math.sin((now / 600) * Math.PI * 2) + 1) / 2);
+    if (map.getLayer(`route-shimmer-${routeId}`)) {
+      map.setPaintProperty(`route-shimmer-${routeId}`, "line-opacity", opacity);
+    }
+    shimmerAnimRef.current.set(routeId, requestAnimationFrame(loop));
+  };
+  shimmerAnimRef.current.set(routeId, requestAnimationFrame(loop));
+}
+
+function stopShimmer(routeId: string) {
+  const raf = shimmerAnimRef.current.get(routeId);
+  if (raf !== undefined) { cancelAnimationFrame(raf); shimmerAnimRef.current.delete(routeId); }
+  const map = mapRef.current;
+  if (map?.getLayer(`route-shimmer-${routeId}`)) {
+    map.setPaintProperty(`route-shimmer-${routeId}`, "line-opacity", 0);
+  }
+}
+
+startShimmerRef.current = startShimmer;
+
+function animateLineDraw(routeId: string, delayMs: number, isBus: boolean, isSc: boolean) {
+  const map = mapRef.current;
+  if (!map) return;
+  const activeMap = map;
+  const existing = drawAnimRef.current.get(routeId);
+  if (existing !== undefined) cancelAnimationFrame(existing);
+
+  const DURATION = 320;
+  const easeOut = (t: number) => 1 - Math.pow(1 - t, 3);
+  let startTime: number | null = null;
+
+  function frame(ts: number) {
+    if (!startTime) startTime = ts + delayMs;
+    const elapsed = ts - startTime;
+    if (elapsed < 0) { drawAnimRef.current.set(routeId, requestAnimationFrame(frame)); return; }
+
+    const t = Math.min(elapsed / DURATION, 1);
+    const progress = easeOut(t);
+    const trim: [number, number] = [progress, 1];
+
+    if (activeMap.getLayer(`route-line-${routeId}`))
+      activeMap.setPaintProperty(`route-line-${routeId}`, "line-trim-offset", trim);
+    if (!isBus && !isSc && activeMap.getLayer(`route-outline-${routeId}`))
+      activeMap.setPaintProperty(`route-outline-${routeId}`, "line-trim-offset", trim);
+
+    if (t < 1) {
+      drawAnimRef.current.set(routeId, requestAnimationFrame(frame));
+    } else {
+      drawAnimRef.current.delete(routeId);
+      if (activeMap.getLayer(`route-line-${routeId}`))
+        activeMap.setPaintProperty(`route-line-${routeId}`, "line-trim-offset", [0, 0]);
+      if (!isBus && !isSc && activeMap.getLayer(`route-outline-${routeId}`))
+        activeMap.setPaintProperty(`route-outline-${routeId}`, "line-trim-offset", [0, 0]);
+    }
+  }
+
+  drawAnimRef.current.set(routeId, requestAnimationFrame(frame));
+}
+
+function triggerAutoSnap(routeId: string) {
+  const existing = snapDebounceRef.current.get(routeId);
+  if (existing !== undefined) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    snapDebounceRef.current.delete(routeId);
+    const route = routesRef.current.find((r) => r.id === routeId);
+    if (!route || route.type !== "bus" || route.stops.length < 2) {
+      stopShimmer(routeId);
+      return;
+    }
+    // Cancel any in-progress winding animation for this route
+    const existingWind = windingAnimRef.current.get(routeId);
+    if (existingWind !== undefined) {
+      cancelAnimationFrame(existingWind);
+      windingAnimRef.current.delete(routeId);
+    }
+    // Snapshot the stop positions at snap-start time; discard result if stops changed
+    const stopsKey = route.stops.map((s) => s.coords.join(",")).join("|");
+    setSnapProgress({ routeId, pct: 5 });
+    const progressTimer = setTimeout(
+      () => setSnapProgress((p) => p?.routeId === routeId ? { routeId, pct: 75 } : p),
+      150,
+    );
+    void (async () => {
+      try {
+        const { snapToRoads } = await import("~/lib/road-snap");
+        const shape = await snapToRoads(route.stops, TOKEN, (pct) => {
+          if (pct === 100) return; // handled below
+          setSnapProgress((p) => p?.routeId === routeId ? { routeId, pct: Math.max(pct, 5) } : p);
+        });
+        clearTimeout(progressTimer);
+        // Check against routesRef (current stops) before applying — discard stale snaps
+        const currentKey = routesRef.current.find((r) => r.id === routeId)?.stops.map((s) => s.coords.join(",")).join("|");
+        const isStale = currentKey !== stopsKey;
+        if (!isStale) {
+          setSnapProgress({ routeId, pct: 100 });
+          // isFirstSnap = route had no shape before → winding animation
+          // isFirstSnap = false → re-snap, old shape was visible → instant update
+          const isFirstSnap = !route.shape;
+          stopShimmer(routeId);
+          const map = mapRef.current;
+          const lineSrc = map?.getSource(`route-${routeId}`) as mapboxgl.GeoJSONSource | undefined;
+          if (isFirstSnap && lineSrc && shape.length >= 2) {
+            const finalGeoJSON = routeToGeoJSON({ ...route, shape });
+            const allCoords = finalGeoJSON.geometry.coordinates as [number, number][];
+            const duration = Math.min(700, Math.max(300, allCoords.length * 2));
+            const startTime = performance.now();
+            const animateWind = (now: number) => {
+              const progress = Math.min((now - startTime) / duration, 1);
+              const eased = 1 - Math.pow(1 - progress, 2);
+              const showCount = Math.max(2, Math.round(eased * allCoords.length));
+              lineSrc.setData({
+                type: "Feature",
+                properties: { id: routeId },
+                geometry: { type: "LineString", coordinates: allCoords.slice(0, showCount) },
+              });
+              if (progress < 1) {
+                const raf = requestAnimationFrame(animateWind);
+                windingAnimRef.current.set(routeId, raf);
+              } else {
+                windingAnimRef.current.delete(routeId);
+                setRoutes((prev) => prev.map((r) => r.id === routeId ? { ...r, shape } : r));
+                setTimeout(() => setSnapProgress((p) => p?.routeId === routeId ? null : p), 600);
+              }
+            };
+            const raf = requestAnimationFrame(animateWind);
+            windingAnimRef.current.set(routeId, raf);
+          } else {
+            // Re-snap or fallback: update route state immediately
+            setRoutes((prev) => prev.map((r) => r.id === routeId ? { ...r, shape } : r));
+            setTimeout(() => setSnapProgress((p) => p?.routeId === routeId ? null : p), 600);
+          }
+        }
+        // stale: stopShimmer not called here — the pending new snap will handle it
+      } catch (err) {
+        clearTimeout(progressTimer);
+        windingAnimRef.current.delete(routeId);
+        stopShimmer(routeId);
+        setSnapProgress((p) => p?.routeId === routeId ? null : p);
+        console.error(`[snap] failed for route ${routeId}:`, err);
+        // Snap failed — restore the fallback line directly so it doesn't stay blank
+        const map = mapRef.current;
+        const src = map?.getSource(`route-${routeId}`) as mapboxgl.GeoJSONSource | undefined;
+        if (src) {
+          const failedRoute = routesRef.current.find((r) => r.id === routeId);
+          src.setData(failedRoute && failedRoute.stops.length >= 2
+            ? routeToGeoJSON(failedRoute)
+            : { type: "FeatureCollection", features: [] });
+        } else {
+          console.warn(`[snap] source route-${routeId} not found, cannot restore fallback line`);
+        }
+      }
+    })();
+  }, 500);
+  snapDebounceRef.current.set(routeId, timer);
+}
+triggerAutoSnapRef.current = triggerAutoSnap;
+
+function copyShareLink() {
+  const center = mapRef.current?.getCenter().toArray() as [number, number] | undefined;
+  const zoom = mapRef.current?.getZoom();
+  const state = { routes: routesRef.current, hiddenRoutes: [...hiddenRoutes], center, zoom };
+  void compressToBase64(JSON.stringify(state)).then((compressed) => {
+    const url = `${window.location.origin}${window.location.pathname}#plan=${compressed}`;
+    void navigator.clipboard.writeText(url).then(() => {
+      setShareLinkCopied(true);
+      setTimeout(() => setShareLinkCopied(false), 2500);
+    });
+  });
+}
+
+function exportSchematicSvg() {
+  const visible = routes.filter((r) => !hiddenRoutes.has(r.id) && r.type !== "bus" && r.stops.length >= 2);
+  if (visible.length === 0) return;
+
+  const W = 1200, H = 800, PAD = 60;
+  // Project lat/lng to canvas coords
+  const lngs = visible.flatMap((r) => r.stops.map((s) => s.coords[0]));
+  const lats = visible.flatMap((r) => r.stops.map((s) => s.coords[1]));
+  const minLng = Math.min(...lngs), maxLng = Math.max(...lngs);
+  const minLat = Math.min(...lats), maxLat = Math.max(...lats);
+  const proj = (lng: number, lat: number): [number, number] => {
+    const x = PAD + ((lng - minLng) / (maxLng - minLng || 1)) * (W - PAD * 2);
+    const y = H - PAD - ((lat - minLat) / (maxLat - minLat || 1)) * (H - PAD * 2);
+    return [x, y];
+  };
+
+  const lines: string[] = [];
+
+  // Background
+  lines.push(`<rect width="${W}" height="${H}" fill="#1a1a2e"/>`);
+
+  // Grid lines (faint)
+  for (let i = 0; i <= 4; i++) {
+    const x = PAD + (i / 4) * (W - PAD * 2);
+    const y = PAD + (i / 4) * (H - PAD * 2);
+    lines.push(`<line x1="${x}" y1="${PAD}" x2="${x}" y2="${H - PAD}" stroke="#ffffff08" stroke-width="1"/>`);
+    lines.push(`<line x1="${PAD}" y1="${y}" x2="${W - PAD}" y2="${y}" stroke="#ffffff08" stroke-width="1"/>`);
+  }
+
+  // Route lines
+  for (const route of visible) {
+    const pts = route.stops.map((s) => proj(s.coords[0], s.coords[1]));
+    const d = pts.map((p, i) => `${i === 0 ? "M" : "L"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+    const strokeW = route.type === "bus" ? 3 : route.type === "lrt" ? 4 : 6;
+    lines.push(`<path d="${d}" fill="none" stroke="${route.color}" stroke-width="${strokeW}" stroke-linecap="round" stroke-linejoin="round" opacity="0.9"/>`);
+  }
+
+  // Stop dots + labels
+  for (const route of visible) {
+    for (const stop of route.stops) {
+      const [x, y] = proj(stop.coords[0], stop.coords[1]);
+      const r = route.type === "bus" ? 3 : route.type === "lrt" ? 4 : 5;
+      lines.push(`<circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${r}" fill="${route.color}" stroke="#1a1a2e" stroke-width="1.5"/>`);
+      lines.push(`<text x="${(x + 7).toFixed(1)}" y="${(y + 4).toFixed(1)}" font-family="ui-sans-serif,system-ui,sans-serif" font-size="9" fill="#ffffffcc">${stop.name.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</text>`);
+    }
+  }
+
+  // Legend
+  const legendX = W - PAD - 160, legendY = PAD;
+  lines.push(`<rect x="${legendX - 8}" y="${legendY - 8}" width="175" height="${visible.length * 18 + 24}" rx="6" fill="#00000066"/>`);
+  lines.push(`<text x="${legendX}" y="${legendY + 8}" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10" font-weight="bold" fill="#ffffff99" letter-spacing="1">LINES</text>`);
+  for (let i = 0; i < visible.length; i++) {
+    const r = visible[i]!;
+    const ly = legendY + 22 + i * 18;
+    lines.push(`<rect x="${legendX}" y="${ly - 6}" width="16" height="6" rx="3" fill="${r.color}"/>`);
+    lines.push(`<text x="${legendX + 22}" y="${ly}" font-family="ui-sans-serif,system-ui,sans-serif" font-size="10" fill="#ffffffcc">${r.name.replace(/&/g, "&amp;")}</text>`);
+  }
+
+  // Title
+  lines.push(`<text x="${PAD}" y="${H - 16}" font-family="ui-sans-serif,system-ui,sans-serif" font-size="11" fill="#ffffff55">Transit Planner · ${new Date().toLocaleDateString("en-CA")}</text>`);
+
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${W}" height="${H}" viewBox="0 0 ${W} ${H}">${lines.join("")}</svg>`;
+  const blob = new Blob([svg], { type: "image/svg+xml" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "transit-schematic.svg";
+  a.click();
+}
+
+function buildExportCanvas(): HTMLCanvasElement | null {
+  const mapCanvas = mapRef.current?.getCanvas();
+  if (!mapCanvas) return null;
+  const W = mapCanvas.width, H = mapCanvas.height;
+  const out = document.createElement("canvas");
+  out.width = W; out.height = H;
+  const ctx = out.getContext("2d");
+  if (!ctx) return null;
+
+  // Draw base map
+  ctx.drawImage(mapCanvas, 0, 0);
+
+  const pad = 16, r = 10;
+  const pill = (x: number, y: number, w: number, h: number) => {
+    ctx.beginPath(); ctx.roundRect(x, y, w, h, r); ctx.fill();
+  };
+
+  // ── Title pill (top-left)
+  const date = new Date().toLocaleDateString("en-CA", { year: "numeric", month: "long", day: "numeric" });
+  ctx.font = "bold 15px ui-sans-serif, system-ui, sans-serif";
+  const titleW = ctx.measureText("Transit Planner").width;
+  ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+  const dateW = ctx.measureText(date).width;
+  const boxW = Math.max(titleW, dateW) + 32;
+  ctx.fillStyle = "rgba(0,0,0,0.62)";
+  pill(pad, pad, boxW, 56);
+  ctx.fillStyle = "#ffffff";
+  ctx.font = "bold 15px ui-sans-serif, system-ui, sans-serif";
+  ctx.fillText("Transit Planner", pad + 16, pad + 22);
+  ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+  ctx.fillStyle = "rgba(255,255,255,0.55)";
+  ctx.fillText(date, pad + 16, pad + 42);
+
+  // ── Legend (bottom-left) — subway + LRT + GO only
+  const legendRoutes = routes.filter(r => r.type !== "bus" && !hiddenRoutes.has(r.id));
+  if (legendRoutes.length > 0) {
+    const lineH = 22, dotR = 5, innerPad = 14;
+    const lH = innerPad * 2 + legendRoutes.length * lineH;
+    ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+    const maxLabel = Math.max(...legendRoutes.map(r => ctx.measureText(r.name).width));
+    const lW = innerPad + dotR * 2 + 8 + maxLabel + innerPad;
+    const lx = pad, ly = H - pad - lH;
+    ctx.fillStyle = "rgba(0,0,0,0.62)";
+    pill(lx, ly, lW, lH);
+    legendRoutes.forEach((route, i) => {
+      const cy = ly + innerPad + i * lineH + lineH / 2;
+      ctx.beginPath();
+      ctx.arc(lx + innerPad + dotR, cy, dotR, 0, Math.PI * 2);
+      ctx.fillStyle = route.color;
+      ctx.fill();
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "12px ui-sans-serif, system-ui, sans-serif";
+      ctx.fillText(route.name, lx + innerPad + dotR * 2 + 8, cy + 4);
+    });
+  }
+
+  return out;
+}
+
+function exportMapPng() {
+  const out = buildExportCanvas();
+  if (!out) return;
+  const a = document.createElement("a");
+  a.href = out.toDataURL("image/png");
+  a.download = "transit-map.png";
+  a.click();
+}
+
+function exportMapPdf() {
+  const out = buildExportCanvas();
+  if (!out) return;
+  const dataUrl = out.toDataURL("image/png");
+  const win = window.open("", "_blank");
+  if (!win) return;
+  win.document.write(`<!DOCTYPE html><html><head><title>Transit Map</title><style>body{margin:0;display:flex;align-items:center;justify-content:center;min-height:100vh;background:#fff}img{max-width:100%;max-height:100vh;object-fit:contain}@media print{body{margin:0}img{width:100%;height:auto}}</style></head><body><img src="${dataUrl}" /></body></html>`);
+  win.document.close();
+  setTimeout(() => win.print(), 500);
+}
+
+function handleDeleteCustomLine(routeId: string) {
+  snapshotHistory();
+  // Cancel any in-progress animations for this route
+  const windRaf = windingAnimRef.current.get(routeId);
+  if (windRaf !== undefined) { cancelAnimationFrame(windRaf); windingAnimRef.current.delete(routeId); }
+  const drawRaf = drawAnimRef.current.get(routeId);
+  if (drawRaf !== undefined) { cancelAnimationFrame(drawRaf); drawAnimRef.current.delete(routeId); }
+  stopShimmer(routeId);
+  const map = mapRef.current;
+  if (map) {
+    [`route-shadow-${routeId}`, `route-outline-${routeId}`, `route-line-${routeId}`, `route-shimmer-${routeId}`, `stops-ring-${routeId}`, `stops-selected-${routeId}`, `stops-dot-${routeId}`, `underground-line-${routeId}`, `portals-dot-${routeId}`].forEach((id) => {
+      if (map.getLayer(id)) map.removeLayer(id);
+    });
+    [`route-${routeId}`, `stops-${routeId}`, `underground-${routeId}`, `portals-${routeId}`].forEach((id) => {
+      if (map.getSource(id)) map.removeSource(id);
+    });
+  }
+  setRoutes((prev) => prev.filter((r) => r.id !== routeId));
+  if (addStationToLine === routeId) setAddStationToLine(null);
+  if (addPortalToLine === routeId) setAddPortalToLine(null);
+  setSelectedRoute(null);
+  setSelectedStop(null);
+}
+
+function handleDeleteStop(stopName: string, routeId: string) {
+  snapshotHistory();
+  setRoutes((prev) =>
+    prev.map((r) => r.id === routeId ? { ...r, shape: undefined, stops: r.stops.filter((s) => s.name !== stopName) } : r)
+  );
+}
+
+function handleToggleStop(name: string) {
+  setDisabledStops((prev) => {
+    const next = new Set(prev);
+    if (next.has(name)) next.delete(name);
+    else next.add(name);
+    return next;
+  });
+}
+
+// ── fetch and cache neighbourhoods GeoJSON for geometry lookups
+useEffect(() => {
+  fetch("/Neighbourhoods - 4326.geojson")
+    .then((r) => r.json())
+    .then((data: GeoJSON.FeatureCollection) => { neighbourhoodsGeoJSONRef.current = data; })
+    .catch(console.error);
+}, []);
+
+// ── keep neighbourhood layers alive across style switches and theme changes
+useEffect(() => {
+  const map = mapRef.current;
+  const geoJSON = neighbourhoodsGeoJSONRef.current;
+  if (!map || !mapLoaded || !geoJSON) return;
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  if (!map.getSource("neighbourhoods")) {
+    map.addSource("neighbourhoods", {
+      type: "geojson",
+      data: geoJSON,
+      promoteId: "AREA_SHORT_CODE",
+    });
+  } else {
+    (map.getSource("neighbourhoods") as mapboxgl.GeoJSONSource).setData(geoJSON);
+  }
+
+  if (!map.getLayer("neighbourhood-fill")) {
+    map.addLayer(
+      {
+        id: "neighbourhood-fill",
+        type: "fill",
+        source: "neighbourhoods",
+        paint: {
+          "fill-color": neighbourhoodPaint.fillColor as mapboxgl.Expression,
+          "fill-opacity": neighbourhoodPaint.fillOpacity as mapboxgl.Expression,
+        },
+      },
+      firstLabelLayer,
+    );
+  } else {
+    map.setPaintProperty("neighbourhood-fill", "fill-color", neighbourhoodPaint.fillColor as mapboxgl.Expression);
+    map.setPaintProperty("neighbourhood-fill", "fill-opacity", neighbourhoodPaint.fillOpacity as mapboxgl.Expression);
+  }
+
+  if (!map.getLayer("neighbourhood-border")) {
+    map.addLayer(
+      {
+        id: "neighbourhood-border",
+        type: "line",
+        source: "neighbourhoods",
+        paint: {
+          "line-color": neighbourhoodPaint.borderColor as mapboxgl.Expression,
+          "line-width": neighbourhoodPaint.borderWidth as mapboxgl.Expression,
+          "line-opacity": neighbourhoodPaint.borderOpacity as mapboxgl.Expression,
+        },
+      },
+      firstLabelLayer,
+    );
+  } else {
+    map.setPaintProperty("neighbourhood-border", "line-color", neighbourhoodPaint.borderColor as mapboxgl.Expression);
+    map.setPaintProperty("neighbourhood-border", "line-width", neighbourhoodPaint.borderWidth as mapboxgl.Expression);
+    map.setPaintProperty("neighbourhood-border", "line-opacity", neighbourhoodPaint.borderOpacity as mapboxgl.Expression);
+  }
+
+  selectedNeighbourhoodsRef.current.forEach((id) => {
+    map.setFeatureState({ source: "neighbourhoods", id }, { selected: true });
+  });
+}, [darkMode, mapLoaded]);
+
+// ── fetch imported metro station data from CSV in /public
+useEffect(() => {
+  let cancelled = false;
+  fetch("/metro_stations.csv")
+    .then((res) => res.text())
+    .then((csvText) => {
+      if (cancelled) return;
+      const fc = parseMetroStationsCsv(csvText);
+      setMetroStationsGeoJSON(fc);
+
+      const map = mapRef.current;
+      if (map) {
+        const src = map.getSource("imported-metro-stations") as mapboxgl.GeoJSONSource | undefined;
+        if (src) src.setData(fc);
+      }
+    })
+    .catch((err) => console.error("Failed to load metro stations CSV:", err));
+  return () => { cancelled = true; };
+}, []);
+
+// ── fetch imported metro line data from GeoJSON in /public
+useEffect(() => {
+  let cancelled = false;
+  fetch("/metro_lines.geojson")
+    .then((res) => res.json())
+    .then((fc: GeoJSON.FeatureCollection) => {
+      if (cancelled) return;
+      setMetroLinesGeoJSON(fc);
+
+      const map = mapRef.current;
+      if (map) {
+        const src = map.getSource("imported-metro-lines") as mapboxgl.GeoJSONSource | undefined;
+        if (src) src.setData(fc);
+      }
+    })
+    .catch((err) => console.error("Failed to load metro lines GeoJSON:", err));
+  return () => { cancelled = true; };
+}, []);
+
+// ── fetch archive bus routes + stops from /public
+useEffect(() => {
+  let cancelled = false;
+  Promise.all([
+    fetch("/bmtc/routes.geojson").then((res) => res.json() as Promise<GeoJSON.FeatureCollection>),
+    fetch("/bmtc/stops.geojson").then((res) => res.json() as Promise<GeoJSON.FeatureCollection>),
+  ])
+    .then(([routesFc, stopsFc]) => {
+      if (cancelled) return;
+
+      const parsed = parseArchiveBusRoutes(routesFc);
+      const mappedStops = mapArchiveStopsToRoutes(stopsFc, parsed);
+
+      if (parsed.routes.length === 0) return;
+
+      const routesWithStops = parsed.routes.map((r) => ({
+        ...r,
+        stops: mappedStops.stopsByRouteId.get(r.id) ?? r.stops,
+      }));
+
+      setArchiveBusRoutes(routesWithStops);
+      setArchiveBusLineFeatures(parsed.lineFeatures);
+      setArchiveBusStopFeatures(mappedStops.stopFeatures);
+    })
+    .catch((err) => {
+      console.warn("Failed to load archive bus routes/stops GeoJSON:", err);
+      if (!cancelled) setBusDataMode("builtin");
+    });
+  return () => {
+    cancelled = true;
+  };
+}, []);
+
+// ── once imported line+station files are ready, replace default route model
+useEffect(() => {
+  if (useImportedMetro || !metroLinesGeoJSON || !metroStationsGeoJSON) return;
+
+  const importedRoutes = buildRoutesFromImportedMetro(metroLinesGeoJSON, metroStationsGeoJSON);
+  if (importedRoutes.length === 0) return;
+
+  const map = mapRef.current;
+  if (map) {
+    const toRemove = new Set<string>([
+      ...ROUTES.map((r) => r.id),
+      ...GO_TRAIN_ROUTES.map((r) => r.id),
+      ...routesRef.current.map((r) => r.id),
+    ]);
+    toRemove.forEach((id) => removeCustomLineFromMap(id));
+  }
+
+  setUseImportedMetro(true);
+  setHiddenRoutes(new Set());
+  setSelectedRoute(null);
+  setSelectedStop(null);
+  routesRef.current = importedRoutes;
+  setRoutes(importedRoutes);
+}, [metroLinesGeoJSON, metroStationsGeoJSON, useImportedMetro]);
+
+// ── fetch population data from Supabase via API
+useEffect(() => {
+  let cancelled = false;
+  fetch("/api/population")
+    .then((res) => res.json())
+    .then((rows: { latitude: number; longitude: number; population: number; area: number }[]) => {
+      if (cancelled) return;
+      if (!Array.isArray(rows)) return;
+      // Compute population density (pop/area), then log-normalize to 0–1
+      // Log scale is essential because density spans several orders of magnitude
+      const densities = rows.map((r) => (r.area > 0 ? r.population / r.area : 0));
+      const logDensities = densities.map((d) => (d > 0 ? Math.log1p(d) : 0));
+      const maxLog = Math.max(1, ...logDensities);
+
+      const features: GeoJSON.Feature<GeoJSON.Point>[] = rows.map((r, i) => ({
+        type: "Feature",
+        properties: {
+          weight: logDensities[i]! / maxLog,
+          density: densities[i]!,
+        },
+        geometry: { type: "Point", coordinates: [r.longitude, r.latitude] },
+      }));
+
+      const fc: GeoJSON.FeatureCollection = { type: "FeatureCollection", features };
+      setPopulationGeoJSON(fc);
+      setPopRawData(rows);
+
+      // Update the map source if it already exists
+      const map = mapRef.current;
+      if (map) {
+        const src = map.getSource("population") as mapboxgl.GeoJSONSource | undefined;
+        if (src) src.setData(fc);
+      }
+    })
+    .catch((err) => console.error("Failed to fetch population data:", err))
+    .finally(() => { if (!cancelled) setPopLoading(false); });
+  return () => { cancelled = true; };
+}, []);
+
+// ── fetch traffic data from Supabase via API
+useEffect(() => {
+  let cancelled = false;
+  setTrafficLoading(true);
+  fetch("/api/traffic")
+    .then(async (res) => {
+      const payload = await res.json();
+      if (!res.ok) {
+        const message = typeof payload?.error === "string" ? payload.error : `HTTP ${res.status}`;
+        throw new Error(message);
+      }
+      return payload;
+    })
+    .then((fc: unknown) => {
+      if (cancelled) return;
+      if (!fc || typeof fc !== "object" || (fc as { type?: string }).type !== "FeatureCollection" || !Array.isArray((fc as { features?: unknown }).features)) {
+        console.warn("[traffic] Invalid FeatureCollection payload", fc);
+        setTrafficGeoJSON(null);
+        return;
+      }
+      const validFc = fc as GeoJSON.FeatureCollection;
+      setTrafficGeoJSON(validFc);
+      const map = mapRef.current;
+      if (map && map.isStyleLoaded()) {
+        const src = map.getSource("traffic") as mapboxgl.GeoJSONSource | undefined;
+        if (src) {
+          src.setData(validFc);
+        }
+      }
+    })
+    .catch((err) => {
+      console.error("Failed to fetch traffic data:", err);
+    })
+    .finally(() => {
+      if (!cancelled) setTrafficLoading(false);
+    });
+  return () => { cancelled = true; };
+}, []);
+
+// ── init map
+useEffect(() => {
+  if (!containerRef.current || mapRef.current) return;
+
+  mapboxgl.accessToken = TOKEN;
+  const mapboxWithTelemetry = mapboxgl as typeof mapboxgl & {
+    setTelemetryEnabled?: (enabled: boolean) => void;
+  };
+  mapboxWithTelemetry.setTelemetryEnabled?.(false);
+
+  const map = new mapboxgl.Map({
+    container: containerRef.current,
+    style: (() => {
+      const s = localStorage.getItem("mapStyleMode") as "streets" | "dark" | "satellite" | "satellite-streets" | null;
+      switch (s) {
+        case "dark": return "mapbox://styles/mapbox/dark-v11";
+        case "satellite": return "mapbox://styles/mapbox/satellite-v9";
+        case "satellite-streets": return "mapbox://styles/mapbox/satellite-streets-v12";
+        default: return "mapbox://styles/mapbox/streets-v12";
+      }
+    })(),
+    center: BANGALORE,
+    zoom: 11.5,
+    pitch: 40,
+    bearing: -10,
+    antialias: true,
+    preserveDrawingBuffer: true,
+  });
+
+  mapRef.current = map;
+
+  const draw = new MapboxDraw({
+    displayControlsDefault: false,
+    styles: [
+      {
+        id: "gl-draw-polygon-fill",
+        type: "fill",
+        filter: ["all", ["==", "$type", "Polygon"], ["!=", "mode", "static"]],
+        paint: { "fill-color": "#6366f1", "fill-opacity": 0.1 },
+      },
+      {
+        id: "gl-draw-polygon-stroke",
+        type: "line",
+        filter: ["all", ["==", "$type", "Polygon"], ["!=", "mode", "static"]],
+        paint: { "line-color": "#6366f1", "line-width": 2, "line-dasharray": [3, 2] },
+      },
+      {
+        id: "gl-draw-point-outer",
+        type: "circle",
+        filter: ["all", ["==", "$type", "Point"], ["==", "meta", "vertex"]],
+        paint: { "circle-radius": 5, "circle-color": "#fff", "circle-stroke-color": "#6366f1", "circle-stroke-width": 2 },
+      },
+      {
+        id: "gl-draw-point-midpoint",
+        type: "circle",
+        filter: ["all", ["==", "$type", "Point"], ["==", "meta", "midpoint"]],
+        paint: { "circle-radius": 3, "circle-color": "#6366f1" },
+      },
+    ],
+  });
+  drawRef.current = draw;
+  map.addControl(draw as unknown as mapboxgl.IControl);
+
+  map.on("draw.create", (e: { features: GeoJSON.Feature[] }) => {
+    const feature = e.features[0];
+    if (feature?.geometry.type === "Polygon") setHasBoundary(true);
+    // Do NOT call draw.changeMode() here — MapboxDraw already transitions
+    // internally. Calling it again can re-trigger draw mode.
+    setDrawMode("normal");
+    drawModeRef.current = "normal";
+    justCompletedBoundaryRef.current = true;
+    setTimeout(() => { justCompletedBoundaryRef.current = false; }, 300);
+  });
+
+  map.on("draw.delete", () => {
+    const all = draw.getAll();
+    setHasBoundary(all.features.some((f) => f.geometry.type === "Polygon"));
+  });
+
+  // NavigationControl replaced by custom React panel below
+  map.addControl(new mapboxgl.ScaleControl({ unit: "metric" }), "bottom-left");
+
+  map.on("load", () => {
+    const firstLabelLayer = map
+      .getStyle()
+      ?.layers?.find(
+        (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+      )?.id;
+
+    // ── Neighbourhood fill/border layers (below routes)
+    map.addSource("neighbourhoods", {
+      type: "geojson",
+      data: "/Neighbourhoods - 4326.geojson",
+      promoteId: "AREA_SHORT_CODE",
+    });
+
+    map.addLayer(
+      {
+        id: "neighbourhood-fill",
+        type: "fill",
+        source: "neighbourhoods",
+        paint: {
+          "fill-color": neighbourhoodPaint.fillColor as mapboxgl.Expression,
+          "fill-opacity": neighbourhoodPaint.fillOpacity as mapboxgl.Expression,
+        },
+      },
+      firstLabelLayer,
+    );
+
+    map.addLayer(
+      {
+        id: "neighbourhood-border",
+        type: "line",
+        source: "neighbourhoods",
+        paint: {
+          "line-color": neighbourhoodPaint.borderColor as mapboxgl.Expression,
+          "line-width": neighbourhoodPaint.borderWidth as mapboxgl.Expression,
+          "line-opacity": neighbourhoodPaint.borderOpacity as mapboxgl.Expression,
+        },
+      },
+      firstLabelLayer,
+    );
+
+    // Neighbourhood click handler — only active in "select" mode
+    let hoveredNeighbourhoodId: string | null = null;
+
+    map.on("mousemove", "neighbourhood-fill", (e) => {
+      if (drawModeRef.current !== "select") {
+        map.getCanvas().style.cursor = "";
+        if (hoveredNeighbourhoodId) {
+          map.setFeatureState(
+            { source: "neighbourhoods", id: hoveredNeighbourhoodId },
+            { hovered: false },
+          );
+          hoveredNeighbourhoodId = null;
+        }
+        return;
+      }
+      map.getCanvas().style.cursor = "pointer";
+      const id = e.features?.[0]?.properties?.AREA_SHORT_CODE as string | undefined;
+      if (!id) return;
+      if (hoveredNeighbourhoodId && hoveredNeighbourhoodId !== id) {
+        try {
+          map.setFeatureState(
+            { source: "neighbourhoods", id: hoveredNeighbourhoodId },
+            { hovered: false },
+          );
+        } catch { /* style switching — source may not exist yet */ }
+      }
+      hoveredNeighbourhoodId = id;
+      try {
+        map.setFeatureState({ source: "neighbourhoods", id }, { hovered: true });
+      } catch { /* style switching */ }
+    });
+
+    map.on("mouseleave", "neighbourhood-fill", () => {
+      map.getCanvas().style.cursor = "";
+      if (hoveredNeighbourhoodId) {
+        try {
+          map.setFeatureState(
+            { source: "neighbourhoods", id: hoveredNeighbourhoodId },
+            { hovered: false },
+          );
+        } catch { /* style switching — source may not exist yet */ }
+        hoveredNeighbourhoodId = null;
+      }
+    });
+
+    map.on("click", "neighbourhood-fill", (e) => {
+      if (drawModeRef.current !== "select") return;
+      if (justCompletedBoundaryRef.current) return;
+      // Station dots sit on top of neighbourhoods — let the station handler take priority
+      if (map.queryRenderedFeatures(e.point, { layers: stopDotLayerIdsRef.current }).length > 0) return;
+      const id = e.features?.[0]?.properties?.AREA_SHORT_CODE as string | undefined;
+      if (!id) return;
+      const name = e.features?.[0]?.properties?.AREA_NAME as string | undefined;
+
+      const current = selectedNeighbourhoodsRef.current;
+
+      if (current.has(id)) {
+        // Deselect this neighbourhood — clear the panel
+        setFocusedNeighbourhood(null);
+        map.setFeatureState({ source: "neighbourhoods", id }, { selected: false });
+        setSelectedNeighbourhoods((prev) => {
+          const next = new Set(prev);
+          next.delete(id);
+          return next;
+        });
+      } else {
+        // Select — show panel for clicked neighbourhood
+        const feat = neighbourhoodsGeoJSONRef.current?.features.find(
+          (f) => f.properties?.AREA_SHORT_CODE === id
+        );
+        const properties = (feat?.properties ?? e.features?.[0]?.properties ?? null) as Record<string, unknown> | null;
+        setFocusedNeighbourhood({
+          id,
+          name: name ?? id,
+          lat: e.lngLat.lat,
+          lng: e.lngLat.lng,
+          geometry: feat?.geometry ?? null,
+          properties,
+        });
+        map.setFeatureState({ source: "neighbourhoods", id }, { selected: true });
+        setSelectedNeighbourhoods((prev) => new Set([...prev, id]));
+      }
+
+      // Stop propagation so route line clicks don't fire
+      e.preventDefault();
+    });
+
+    // 3D buildings
+    map.addLayer(
+      {
+        id: "3d-buildings",
+        source: "composite",
+        "source-layer": "building",
+        filter: ["==", "extrude", "true"],
+        type: "fill-extrusion",
+        minzoom: 12,
+        paint: {
+          "fill-extrusion-color": "#e8e0d4",
+          "fill-extrusion-height": [
+            "interpolate",
+            ["linear"],
+            ["zoom"],
+            12,
+            0,
+            12.05,
+            ["get", "height"],
+          ],
+          "fill-extrusion-base": [
+            "interpolate",
+            ["linear"],
+            ["zoom"],
+            12,
+            0,
+            12.05,
+            ["get", "min_height"],
+          ],
+          "fill-extrusion-opacity": 0.7,
+        },
+      },
+      firstLabelLayer,
+    );
+
+    // Population heatmap — initialize with empty data, then sync via effect
+    map.addSource("population", {
+      type: "geojson",
+      data: { type: "FeatureCollection" as const, features: [] },
+    });
+
+    // Population heatmap — fades out as you zoom in
+    map.addLayer(
+      {
+        id: "population-heatmap",
+        type: "heatmap",
+        source: "population",
+        paint: {
+          "heatmap-weight": ["interpolate", ["linear"], ["get", "weight"], 0, 0, 1, 1],
+          "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 8, 0.8, 12, 2, 15, 3.5],
+          "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 8, 12, 11, 28, 13, 55, 16, 95],
+          "heatmap-color": [
+            "interpolate", ["linear"], ["heatmap-density"],
+            0, "rgba(0,255,0,0)",
+            0.15, "rgba(0,255,80,0.35)",
+            0.30, "rgba(120,255,0,0.55)",
+            0.45, "rgba(255,255,0,0.75)",
+            0.60, "rgba(255,200,0,0.85)",
+            0.75, "rgba(255,140,0,0.90)",
+            0.90, "rgba(255,0,0,0.95)",
+            1, "rgba(180,0,0,1)"
+          ],
+          "heatmap-opacity": ["interpolate", ["linear"], ["zoom"], 9, 0, 10, 0.8, 18, 0.8],
+        },
+      },
+      firstLabelLayer,
+    );
+
+    // Population circle points removed entirely for a natural continuous heatmap look
+
+
+    // Traffic lines — initialize with empty data, then sync via effect
+    map.addSource("traffic", {
+      type: "geojson",
+      data: { type: "FeatureCollection" as const, features: [] },
+    });
+
+    map.addLayer(
+      {
+        id: "traffic-lines",
+        type: "line",
+        source: "traffic",
+        layout: { "line-join": "round", "line-cap": "round", visibility: "none" },
+        paint: {
+          "line-width": ["interpolate", ["linear"], ["zoom"], 10, 1.5, 14, 4],
+          "line-color": [
+            "case",
+            ["!=", ["get", "avg_traffic"], null],
+            [
+              "match",
+              ["get", "traffic_color"],
+              "green",
+              "#22c55e",
+              "yellow",
+              "#f59e0b",
+              "red",
+              "#ef4444",
+              "#22c55e"
+            ],
+            "#22c55e"
+          ],
+
+          "line-opacity": 0.5,
+        },
+      },
+      firstLabelLayer,
+    );
+
+    // ── Shared bus layers (2 GeoJSON sources, 4 layers — replaces per-route bus layers)
+    const visibleBusRouteIds = new Set(
+      BUS_ROUTES.filter((r) => !hiddenRoutes.has(r.id)).map((r) => r.id),
+    );
+    const busLinesFeatures: GeoJSON.Feature<GeoJSON.LineString>[] = BUS_ROUTES.map((r, idx) => ({
+      type: "Feature" as const,
+      id: idx,
+      properties: { routeId: r.id, color: r.color },
+      geometry: {
+        type: "LineString" as const,
+        coordinates: (r.shape ?? r.stops.map((s) => s.coords)),
+      },
+    }));
+    const busStopsFeatures: GeoJSON.Feature<GeoJSON.Point>[] = BUS_ROUTES.flatMap((r) =>
+      r.stops.map((s) => ({
+        type: "Feature" as const,
+        properties: { routeId: r.id, color: r.color, name: s.name },
+        geometry: { type: "Point" as const, coordinates: s.coords },
+      })),
+    );
+    const hiddenBusIds = BUS_ROUTES.map((r) => r.id).filter((id) => !visibleBusRouteIds.has(id));
+    const busFilter: mapboxgl.FilterSpecification =
+      hiddenBusIds.length > 0
+        ? ["!", ["in", ["get", "routeId"], ["literal", hiddenBusIds]]]
+        : ["literal", true];
+
+    map.addSource("bus-lines-source", {
+      type: "geojson",
+      data: { type: "FeatureCollection", features: busLinesFeatures },
+    });
+    map.addSource("bus-stops-source", {
+      type: "geojson",
+      data: { type: "FeatureCollection", features: busStopsFeatures },
+    });
+
+    map.addLayer({
+      id: "bus-line-shadow",
+      type: "line",
+      source: "bus-lines-source",
+      filter: busFilter,
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: {
+        "line-color": ["get", "color"] as unknown as string,
+        "line-opacity": 0.08,
+        "line-width": 5,
+        "line-blur": 3,
+      },
+    });
+
+    map.addLayer({
+      id: "bus-line-layer",
+      type: "line",
+      source: "bus-lines-source",
+      filter: busFilter,
+      layout: { "line-join": "round", "line-cap": "round" },
+      paint: {
+        "line-color": ["get", "color"] as unknown as string,
+        "line-opacity": ["case", ["boolean", ["feature-state", "hovered"], false], 1.0, 0.7] as unknown as number,
+        "line-width": ["case", ["boolean", ["feature-state", "hovered"], false], 4, 2] as unknown as number,
+      },
+    });
+
+    map.addLayer({
+      id: "bus-stops-ring",
+      type: "circle",
+      source: "bus-stops-source",
+      filter: busFilter,
+      minzoom: 14,
+      paint: {
+        "circle-color": ["get", "color"] as unknown as string,
+        "circle-opacity": 0.5,
+        "circle-radius": 2.5,
+      },
+    });
+
+    map.addLayer({
+      id: "bus-stops-dot",
+      type: "circle",
+      source: "bus-stops-source",
+      filter: busFilter,
+      minzoom: 14,
+      paint: {
+        "circle-color": "#ffffff",
+        "circle-stroke-color": ["get", "color"] as unknown as string,
+        "circle-radius": 1.5,
+        "circle-stroke-width": 1,
+      },
+    });
+
+    // Click handler on shared bus stop dot layer
+    map.on("click", "bus-stops-dot", (e) => {
+      if (didDragStopRef.current) { didDragStopRef.current = false; return; }
+      const props = e.features?.[0]?.properties as { name?: string; routeId?: string } | undefined;
+      const name = props?.name;
+      const routeId = props?.routeId;
+      if (!name || !routeId) return;
+      if (!addStationToLineRef.current) e.originalEvent.stopPropagation();
+      if (drawModeRef.current === "select") {
+        const key = `${name}::${routeId}`;
+        const next = new Set(selectedStationsRef.current);
+        if (next.has(key)) next.delete(key); else next.add(key);
+        selectedStationsRef.current = next;
+        setSelectedStations(new Set(next));
+        return;
+      }
+      const busRoute = activeBusRoutesRef.current.find((r) => r.id === routeId);
+      if (!busRoute) return;
+      const { x, y } = e.point;
+      setStationPopup({ name, routeId, x, y, coords: [e.lngLat.lng, e.lngLat.lat] });
+      setSelectedRoute(busRoute);
+      setSelectedStop(name);
+    });
+
+    map.on("mouseenter", "bus-stops-dot", () => { map.getCanvas().style.cursor = "pointer"; });
+    map.on("mouseleave", "bus-stops-dot", () => { map.getCanvas().style.cursor = ""; });
+
+    map.on("click", "bus-line-layer", (e) => {
+      const routeId = e.features?.[0]?.properties?.routeId as string | undefined;
+      const busRoute = activeBusRoutesRef.current.find((r) => r.id === routeId);
+      if (busRoute) { setSelectedRoute(busRoute); setSelectedStop(null); }
+    });
+
+    let hoveredBusFeatureId: number | string | null = null;
+
+    map.on("mousemove", "bus-line-layer", (e) => {
+      const featureId = e.features?.[0]?.id;
+      if (featureId === undefined || featureId === null) return;
+      map.getCanvas().style.cursor = "pointer";
+      if (featureId !== hoveredBusFeatureId) {
+        if (hoveredBusFeatureId !== null) {
+          map.setFeatureState({ source: "bus-lines-source", id: hoveredBusFeatureId }, { hovered: false });
+        }
+        hoveredBusFeatureId = featureId;
+        map.setFeatureState({ source: "bus-lines-source", id: featureId }, { hovered: true });
+      }
+    });
+
+    map.on("mouseleave", "bus-line-layer", () => {
+      map.getCanvas().style.cursor = "";
+      if (hoveredBusFeatureId !== null) {
+        map.setFeatureState({ source: "bus-lines-source", id: hoveredBusFeatureId }, { hovered: false });
+        hoveredBusFeatureId = null;
+      }
+    });
+
+
+    // Map-level click: add station to selected line, or close popup
+    map.on("click", (e) => {
+      // Handle isochrone origin picking
+      if (pickingIsochroneOriginRef.current) {
+        pickingIsochroneOriginRef.current = false;
+        setPickingIsochroneOrigin(false);
+        setIsochroneOrigin([e.lngLat.lng, e.lngLat.lat]);
+        map.getCanvas().style.cursor = "";
+        return;
+      }
+
+      // Measure tool intercepts first
+      if (measureModeRef.current) {
+        const pt: [number, number] = [e.lngLat.lng, e.lngLat.lat];
+        if (measurePtsRef.current.length === 0) {
+          measurePtsRef.current = [pt];
+          setMeasurePoints([pt]);
+          setMeasureDistanceKm(0);
+        } else {
+          const a = measurePtsRef.current[0]!;
+          measurePtsRef.current = [];
+          const pts: [[number, number], [number, number]] = [a, pt];
+          setMeasurePoints(pts);
+          const dx = pts[1][0] - pts[0][0], dy = pts[1][1] - pts[0][1];
+          const latMid = ((pts[0][1] + pts[1][1]) / 2) * Math.PI / 180;
+          const rx = dx * Math.cos(latMid);
+          const dist = Math.sqrt(rx * rx + dy * dy) * 111.32;
+          setMeasureDistanceKm(Math.round(dist * 100) / 100);
+        }
+        return;
+      }
+
+      const stopLayers = (map.getStyle()?.layers ?? [])
+        .filter((l) => l.id.startsWith("stops-dot-"))
+        .map((l) => l.id);
+      const hitStop = stopLayers.length > 0 && map.queryRenderedFeatures(e.point, { layers: stopLayers }).length > 0;
+
+      if (!hitStop) setStationPopup(null);
+
+      const lineId = addStationToLineRef.current;
+      if (lineId && !hitStop) {
+        const coords: [number, number] = [e.lngLat.lng, e.lngLat.lat];
+        const currentCounter = stopCounterRef.current;
+        const tempName = `Station ${currentCounter}`;
+        snapshotHistory();
+        stopCounterRef.current = currentCounter + 1;
+        setRoutes((prev) => prev.map((r) => {
+          if (r.id !== lineId) return r;
+          const newStop = { name: tempName, coords };
+          if (r.stops.length === 0) return { ...r, shape: undefined, stops: [newStop] };
+          const insertIdx = bestInsertIndex(coords, r.stops);
+          const newStops = [...r.stops.slice(0, insertIdx), newStop, ...r.stops.slice(insertIdx)];
+          const roadSnapped = r.type === "bus";
+          return { ...r, stops: newStops, shape: roadSnapped ? r.shape : undefined };
+        }));
+        // Auto-snap bus routes to roads after each stop placement
+        const routeBeforeAdd = routesRef.current.find((r) => r.id === lineId);
+        if (routeBeforeAdd?.type === "bus" && routeBeforeAdd.stops.length >= 1) {
+          startShimmerRef.current(lineId);
+          triggerAutoSnapRef.current(lineId);
+        }
+        // Geocode asynchronously and rename from temp name
+        void reverseGeocodeStation(coords[0], coords[1]).then((geoName) => {
+          if (!geoName) return;
+          setRoutes((prev) => prev.map((r) =>
+            r.id === lineId ? { ...r, stops: r.stops.map(s => s.name === tempName ? { ...s, name: geoName } : s) } : r
+          ));
+        });
+        return;
+      }
+
+      // Portal placement mode
+      const portalLineId = addPortalToLineRef.current;
+      if (portalLineId) {
+        const coords: [number, number] = [e.lngLat.lng, e.lngLat.lat];
+        snapshotHistory();
+        setRoutes((prev) => prev.map((r) => {
+          if (r.id !== portalLineId) return r;
+          // Snap portal coord to route shape
+          const shape = r.shape ?? r.stops.map((s) => s.coords);
+          const snapped = shape.length >= 2 ? snapToShape(coords, shape) : coords;
+          return { ...r, portals: [...(r.portals ?? []), { coords: snapped }] };
+        }));
+      }
+    });
+
+    // Close popup when map moves
+    map.on("move", () => setStationPopup(null));
+
+    // Double-click exits add-station mode
+    map.on("dblclick", (e) => {
+      if (addStationToLineRef.current) {
+        e.preventDefault();
+        setAddStationToLine(null);
+      }
+    });
+
+    // Pre-load metro/rail shapes so routes render with real track geometry on first paint
+    fetch("/gotransit/go-rail-shapes.geojson")
+      .then((r) => r.json())
+      .then((geojson: { features: Array<{ properties: { variant_id: string }; geometry: { coordinates: [number, number][] } }> }) => {
+        const shapeByVariant = new Map<string, [number, number][]>();
+        for (const f of geojson.features) shapeByVariant.set(f.properties.variant_id, f.geometry.coordinates);
+        goShapesRef.current = shapeByVariant;
+        setRoutes((prev) => applyGoShapes(prev));
+      })
+      .catch((e) => console.warn("[go-shapes] pre-load failed", e))
+      .finally(() => setMapLoaded(true));
+  });
+
+  // Escape cancels an in-progress boundary draw
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "Enter" && addStationToLineRef.current) {
+      setAddStationToLine(null);
+      return;
+    }
+    if (e.key === "Backspace" || e.key === "Delete") {
+      const popup = stationPopupRef.current;
+      if (!popup) return;
+      if (!routesRef.current.some((r) => r.id === popup.routeId)) return;
+      e.preventDefault();
+      handleDeleteStop(popup.name, popup.routeId);
+      setStationPopup(null);
+      return;
+    }
+    if (e.key === "Escape" && drawModeRef.current === "boundary") {
+      draw.deleteAll();
+      draw.changeMode("simple_select");
+      setHasBoundary(false);
+      setDrawMode("normal");
+      drawModeRef.current = "normal";
+    } else if (e.key === "z" && (e.ctrlKey || e.metaKey) && !e.shiftKey) {
+      e.preventDefault();
+      const prev = historyRef.current.pop();
+      if (prev !== undefined) {
+        redoStackRef.current.push({
+          routes: [...routesRef.current],
+          counter: stopCounterRef.current,
+        });
+        stopCounterRef.current = prev.counter;
+        routesRef.current = prev.routes;
+        setRoutes(prev.routes);
+        setCanUndo(historyRef.current.length > 0);
+        setCanRedo(true);
+      }
+    } else if (e.key === "z" && (e.ctrlKey || e.metaKey) && e.shiftKey) {
+      e.preventDefault();
+      const next = redoStackRef.current.pop();
+      if (next !== undefined) {
+        historyRef.current.push({
+          routes: [...routesRef.current],
+          counter: stopCounterRef.current,
+        });
+        stopCounterRef.current = next.counter;
+        routesRef.current = next.routes;
+        setRoutes(next.routes);
+        setCanUndo(true);
+        setCanRedo(redoStackRef.current.length > 0);
+      }
+    }
+  };
+  document.addEventListener("keydown", onKeyDown);
+
+  return () => {
+    document.removeEventListener("keydown", onKeyDown);
+    map.remove();
+    mapRef.current = null;
+  };
+}, []);
+
+// ── keep population source in sync; re-adds layers if wiped by style switch
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !populationGeoJSON) return;
+  const firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id;
+  if (!map.getSource("population")) {
+    map.addSource("population", { type: "geojson", data: populationGeoJSON });
+    map.addLayer({ id: "population-heatmap", type: "heatmap", source: "population", paint: { "heatmap-weight": ["interpolate", ["linear"], ["get", "weight"], 0, 0, 1, 1], "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 10, 1, 15, 3], "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 10, 15, 13, 35, 16, 75], "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"], 0, "rgba(0, 255, 0, 0)", 0.2, "rgba(0, 255, 0, 0.8)", 0.4, "rgba(255, 255, 0, 0.8)", 0.6, "rgba(255, 140, 0, 0.8)", 0.8, "rgba(255, 0, 0, 0.8)", 1, "rgba(139, 0, 0, 0.8)"], "heatmap-opacity": ["interpolate", ["linear"], ["zoom"], 9, 0, 10, 0.8, 18, 0.8] } }, firstLabelLayer);
+    return; // data already set via addSource
+  }
+  (map.getSource("population") as mapboxgl.GeoJSONSource).setData(populationGeoJSON);
+}, [populationGeoJSON, mapLoaded]);
+
+// ── keep imported metro stations source in sync; re-add layers after style switch
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !metroStationsGeoJSON) return;
+
+  if (useImportedMetro) {
+    if (map.getLayer("imported-metro-stations-label")) map.removeLayer("imported-metro-stations-label");
+    if (map.getLayer("imported-metro-stations-dot")) map.removeLayer("imported-metro-stations-dot");
+    if (map.getSource("imported-metro-stations")) map.removeSource("imported-metro-stations");
+    return;
+  }
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  if (!map.getSource("imported-metro-stations")) {
+    map.addSource("imported-metro-stations", {
+      type: "geojson",
+      data: metroStationsGeoJSON,
+    });
+
+    map.addLayer(
+      {
+        id: "imported-metro-stations-dot",
+        type: "circle",
+        source: "imported-metro-stations",
+        minzoom: 10,
+        paint: {
+          "circle-radius": ["interpolate", ["linear"], ["zoom"], 10, 3, 14, 5],
+          "circle-color": "#2563eb",
+          "circle-stroke-color": "#ffffff",
+          "circle-stroke-width": 1.5,
+          "circle-opacity": 0.9,
+        },
+      },
+      firstLabelLayer,
+    );
+
+    map.addLayer(
+      {
+        id: "imported-metro-stations-label",
+        type: "symbol",
+        source: "imported-metro-stations",
+        minzoom: 12,
+        layout: {
+          "text-field": ["coalesce", ["get", "name"], ""],
+          "text-size": 11,
+          "text-offset": [0, 1.1],
+          "text-anchor": "top",
+        },
+        paint: {
+          "text-color": "#ffffff",
+          "text-halo-color": "#0f172a",
+          "text-halo-width": 1.1,
+        },
+      },
+    );
+    return;
+  }
+
+  (map.getSource("imported-metro-stations") as mapboxgl.GeoJSONSource).setData(metroStationsGeoJSON);
+}, [metroStationsGeoJSON, mapLoaded, useImportedMetro]);
+
+// ── keep imported metro lines source in sync; re-add layer after style switch
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !metroLinesGeoJSON) return;
+
+  if (useImportedMetro) {
+    if (map.getLayer("imported-metro-lines-layer")) map.removeLayer("imported-metro-lines-layer");
+    if (map.getSource("imported-metro-lines")) map.removeSource("imported-metro-lines");
+    return;
+  }
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  if (!map.getSource("imported-metro-lines")) {
+    map.addSource("imported-metro-lines", {
+      type: "geojson",
+      data: metroLinesGeoJSON,
+    });
+
+    map.addLayer(
+      {
+        id: "imported-metro-lines-layer",
+        type: "line",
+        source: "imported-metro-lines",
+        layout: { "line-join": "round", "line-cap": "round" },
+        paint: {
+          "line-color": "#fbbf24",
+          "line-opacity": 0.62,
+          "line-width": ["interpolate", ["linear"], ["zoom"], 9, 1.5, 13, 3.5],
+        },
+      },
+      firstLabelLayer,
+    );
+    return;
+  }
+
+  (map.getSource("imported-metro-lines") as mapboxgl.GeoJSONSource).setData(metroLinesGeoJSON);
+}, [metroLinesGeoJSON, mapLoaded, useImportedMetro]);
+
+// ── keep traffic source in sync; re-adds layer if wiped by style switch
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !trafficGeoJSON) return;
+  const firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id;
+  if (!map.getSource("traffic")) {
+    map.addSource("traffic", { type: "geojson", data: trafficGeoJSON });
+    map.addLayer({ id: "traffic-lines", type: "line", source: "traffic", layout: { "line-join": "round", "line-cap": "round", visibility: showTraffic ? "visible" : "none" }, paint: { "line-width": ["interpolate", ["linear"], ["zoom"], 10, 1.5, 14, 4], "line-color": ["case", ["!=", ["get", "avg_traffic"], null], ["match", ["get", "traffic_color"], "green", "#22c55e", "yellow", "#f59e0b", "red", "#ef4444", "#22c55e"], "#22c55e"], "line-opacity": 0.5 } }, firstLabelLayer);
+    return;
+  }
+  (map.getSource("traffic") as mapboxgl.GeoJSONSource).setData(trafficGeoJSON);
+}, [trafficGeoJSON, mapLoaded]);
+
+// ── keep bus lines source in sync (archive or built-in)
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const src = map.getSource("bus-lines-source") as mapboxgl.GeoJSONSource | undefined;
+  if (!src) return;
+  src.setData({ type: "FeatureCollection", features: activeBusLineFeatures });
+}, [activeBusLineFeatures, mapLoaded]);
+
+// ── keep bus stops source in sync (archive or built-in)
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const src = map.getSource("bus-stops-source") as mapboxgl.GeoJSONSource | undefined;
+  if (!src) return;
+  src.setData({ type: "FeatureCollection", features: activeBusStopFeatures });
+}, [activeBusStopFeatures, mapLoaded]);
+
+// ── population visibility toggle (heatmap)
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const vis = showHeatmap ? "visible" : "none";
+  if (map.getLayer("population-heatmap")) {
+    map.setLayoutProperty("population-heatmap", "visibility", vis);
+  }
+}, [showHeatmap, mapLoaded]);
+
+// ── traffic lines visibility toggle
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  if (map.getLayer("traffic-lines")) {
+    map.setLayoutProperty("traffic-lines", "visibility", showTraffic ? "visible" : "none");
+  }
+}, [showTraffic, mapLoaded, trafficGeoJSON]);
+
+// ── per-route visibility toggle
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const prev = prevHiddenRef.current;
+
+  // Bus routes: use a single setFilter on the shared bus layers
+  // Exclude both hidden routes AND routes that have been promoted to the editable routes state
+  const excludedBusIds = activeBusRoutes.map((r) => r.id).filter((id) => hiddenRoutes.has(id) || routesRef.current.some((r) => r.id === id));
+  const busFilter: mapboxgl.FilterSpecification =
+    excludedBusIds.length > 0
+      ? ["!", ["in", ["get", "routeId"], ["literal", excludedBusIds]]]
+      : ["literal", true];
+  for (const layerId of ["bus-line-shadow", "bus-line-layer", "bus-stops-ring", "bus-stops-dot"]) {
+    if (map.getLayer(layerId)) map.setFilter(layerId, busFilter);
+  }
+
+  // Non-bus routes: cover all routes in the unified model
+  for (const route of routesRef.current) {
+    const wasHidden = prev.has(route.id);
+    const isHidden = hiddenRoutes.has(route.id);
+    if (wasHidden === isHidden) continue;
+    const vis = isHidden ? "none" : "visible";
+    for (const layerId of [`route-shadow-${route.id}`, `route-outline-${route.id}`, `route-line-${route.id}`, `stops-ring-${route.id}`, `stops-selected-${route.id}`, `stops-dot-${route.id}`]) {
+      if (map.getLayer(layerId)) map.setLayoutProperty(layerId, "visibility", vis);
+    }
+  }
+
+  prevHiddenRef.current = new Set(hiddenRoutes);
+}, [hiddenRoutes, routes, mapLoaded, activeBusRoutes]);
+
+// ── coverage zones overlay ──────────────────────────────────────────────────
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const SOURCE = "coverage-zones";
+  const LAYER = "coverage-circles";
+  if (map.getLayer(LAYER)) map.removeLayer(LAYER);
+  if (map.getSource(SOURCE)) map.removeSource(SOURCE);
+  if (!showCoverageZones) return;
+  const features = routes.flatMap((r) =>
+    r.stops.map((s) => ({
+      type: "Feature" as const,
+      geometry: { type: "Point" as const, coordinates: s.coords },
+      properties: { color: r.color },
+    }))
+  );
+  map.addSource(SOURCE, {
+    type: "geojson",
+    data: { type: "FeatureCollection", features },
+  });
+  const beforeId = map.getLayer("neighbourhood-fill") ? "neighbourhood-fill" : undefined;
+  map.addLayer(
+    {
+      id: LAYER,
+      type: "circle",
+      source: SOURCE,
+      paint: {
+        "circle-radius": [
+          "interpolate", ["linear"], ["zoom"],
+          9, 4, 11, 9, 13, 30, 15, 110,
+        ],
+        "circle-color": "#0ea5e9",
+        "circle-opacity": 0.08,
+        "circle-stroke-color": "#0ea5e9",
+        "circle-stroke-width": 1,
+        "circle-stroke-opacity": 0.25,
+      },
+    },
+    beforeId,
+  );
+}, [showCoverageZones, routes, mapLoaded]);
+
+// ── service heatmap overlay ──────────────────────────────────────────────────
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const SOURCE = "service-heatmap";
+  const LAYER = "service-heatmap-layer";
+  if (map.getLayer(LAYER)) map.removeLayer(LAYER);
+  if (map.getSource(SOURCE)) map.removeSource(SOURCE);
+  if (!showServiceHeatmap) return;
+  const features = routes.flatMap((r) =>
+    r.stops.map((s) => ({
+      type: "Feature" as const,
+      geometry: { type: "Point" as const, coordinates: s.coords },
+      properties: {
+        weight: r.type === "subway" || r.type === "lrt" ? 3 : 1,
+      },
+    }))
+  );
+  map.addSource(SOURCE, { type: "geojson", data: { type: "FeatureCollection", features } });
+  const beforeId = map.getLayer("neighbourhood-fill") ? "neighbourhood-fill" : undefined;
+  map.addLayer(
+    {
+      id: LAYER,
+      type: "heatmap",
+      source: SOURCE,
+      paint: {
+        "heatmap-weight": ["get", "weight"],
+        "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 8, 0.5, 14, 2],
+        "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 9, 15, 13, 35],
+        "heatmap-color": [
+          "interpolate", ["linear"], ["heatmap-density"],
+          0, "rgba(0,0,0,0)",
+          0.2, "#4ade80",
+          0.5, "#fbbf24",
+          0.8, "#f97316",
+          1, "#ef4444",
+        ],
+        "heatmap-opacity": 0.65,
+      },
+    },
+    beforeId,
+  );
+}, [showServiceHeatmap, routes, mapLoaded]);
+
+// ── isochrone overlay ────────────────────────────────────────────────────────
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const SRC = "isochrone-source";
+  const LAYERS = ["isochrone-fill-60", "isochrone-fill-45", "isochrone-fill-30", "isochrone-fill-15", "isochrone-outline"];
+  const cleanup = () => {
+    LAYERS.forEach((l) => { if (map.getLayer(l)) map.removeLayer(l); });
+    if (map.getSource(SRC)) map.removeSource(SRC);
+  };
+  cleanup();
+  if (!isochroneOrigin || !TOKEN) return;
+  const [lng, lat] = isochroneOrigin;
+  const mins = [15, 30, 45, 60].filter((m) => m <= isochroneMinutes);
+  const url = `https://api.mapbox.com/isochrone/v1/mapbox/${isoMode}/${lng},${lat}?contours_minutes=${mins.join(",")}&polygons=true&access_token=${TOKEN}`;
+  fetch(url)
+    .then((r) => r.json())
+    .then((geojson) => {
+      if (!map.getSource(SRC)) {
+        map.addSource(SRC, { type: "geojson", data: geojson });
+      } else {
+        (map.getSource(SRC) as mapboxgl.GeoJSONSource).setData(geojson);
+        return;
+      }
+      const colors: Record<number, string> = { 15: "#10b981", 30: "#f59e0b", 45: "#ef4444", 60: "#7c3aed" };
+      const beforeId = map.getLayer("neighbourhood-fill") ? "neighbourhood-fill" : undefined;
+      // Draw largest to smallest so they stack correctly
+      [...mins].reverse().forEach((m) => {
+        map.addLayer({ id: `isochrone-fill-${m}`, type: "fill", source: SRC, filter: ["==", ["get", "contour"], m], paint: { "fill-color": colors[m] ?? "#888", "fill-opacity": 0.12 } }, beforeId);
+      });
+      map.addLayer({ id: "isochrone-outline", type: "line", source: SRC, paint: { "line-color": ["get", "color"], "line-width": 1.5, "line-opacity": 0.6 } }, beforeId);
+    })
+    .catch((e) => console.warn("[isochrone] fetch failed", e));
+  return cleanup;
+}, [isochroneOrigin, isochroneMinutes, isoMode, mapLoaded]);
+
+// ── catchment circles overlay ─────────────────────────────────────────────
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const SRC = "catchment-src", FILL = "catchment-fill", LINE = "catchment-line";
+  const cleanup = () => { [FILL, LINE].forEach((l) => { if (map.getLayer(l)) map.removeLayer(l); }); if (map.getSource(SRC)) map.removeSource(SRC); };
+  cleanup();
+  if (!showCatchment) return;
+  const seen = new Set<string>();
+  const features: GeoJSON.Feature[] = [];
+  for (const r of routes) {
+    if (hiddenRoutes.has(r.id)) continue;
+    for (const s of r.stops) {
+      const k = `${s.coords[0].toFixed(4)},${s.coords[1].toFixed(4)}`;
+      if (seen.has(k)) continue;
+      seen.add(k);
+      features.push({ type: "Feature", properties: {}, geometry: { type: "Polygon", coordinates: [circlePolygon(s.coords, catchmentRadius)] } });
+    }
+  }
+  map.addSource(SRC, { type: "geojson", data: { type: "FeatureCollection", features } });
+  map.addLayer({ id: FILL, type: "fill", source: SRC, paint: { "fill-color": "#10b981", "fill-opacity": 0.06 } });
+  map.addLayer({ id: LINE, type: "line", source: SRC, paint: { "line-color": "#10b981", "line-width": 1, "line-opacity": 0.35 } });
+  return cleanup;
+}, [showCatchment, catchmentRadius, routes, hiddenRoutes, mapLoaded]);
+
+// ── disruption buffer overlay ─────────────────────────────────────────────
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const SRC = "disruption-src", FILL = "disruption-fill", LINE = "disruption-line";
+  const cleanup = () => { [FILL, LINE].forEach((l) => { if (map.getLayer(l)) map.removeLayer(l); }); if (map.getSource(SRC)) map.removeSource(SRC); };
+  cleanup();
+  if (!showDisruption) return;
+  const affected = disruptionRouteId ? routes.filter((r) => r.id === disruptionRouteId) : routes.filter((r) => !hiddenRoutes.has(r.id));
+  const features: GeoJSON.Feature[] = affected.flatMap((r) =>
+    r.stops.map((s) => ({ type: "Feature" as const, properties: {}, geometry: { type: "Polygon" as const, coordinates: [circlePolygon(s.coords, disruptionRadius)] } }))
+  );
+  map.addSource(SRC, { type: "geojson", data: { type: "FeatureCollection", features } });
+  map.addLayer({ id: FILL, type: "fill", source: SRC, paint: { "fill-color": "#ef4444", "fill-opacity": 0.1 } });
+  map.addLayer({ id: LINE, type: "line", source: SRC, paint: { "line-color": "#ef4444", "line-width": 1, "line-opacity": 0.4, "line-dasharray": [3, 2] } });
+  return cleanup;
+}, [showDisruption, disruptionRadius, disruptionRouteId, routes, hiddenRoutes, mapLoaded]);
+
+// ── measure tool ──────────────────────────────────────────────────────────
+// Reset measure mode when the Tools panel is closed so clicks aren't intercepted
+useEffect(() => { if (!experimentalFeatures) setMeasureMode(false); }, [experimentalFeatures]);
+useEffect(() => {
+  measureModeRef.current = measureMode;
+  if (!measureMode) { measurePtsRef.current = []; setMeasurePoints(null); setMeasureDistanceKm(null); }
+}, [measureMode]);
+
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const SRC = "measure-src", LINE = "measure-line", DOT = "measure-dot", LABEL = "measure-label";
+  const cleanup = () => {
+    if (map.getLayer(LABEL)) map.removeLayer(LABEL);
+    if (map.getLayer(DOT)) map.removeLayer(DOT);
+    if (map.getLayer(LINE)) map.removeLayer(LINE);
+    if (map.getSource(SRC)) map.removeSource(SRC);
+  };
+  cleanup();
+  if (!measurePoints || measurePoints.length === 0 || !measurePoints[0]) return;
+
+  const features: GeoJSON.Feature[] = [];
+  features.push({
+    type: "Feature",
+    geometry: { type: "Point", coordinates: measurePoints[0]! },
+    properties: {}
+  });
+
+  if (measurePoints.length === 2 && measurePoints[0] && measurePoints[1]) {
+    features.push({
+      type: "Feature",
+      geometry: { type: "LineString", coordinates: [measurePoints[0]!, measurePoints[1]!] },
+      properties: {}
+    });
+    features.push({
+      type: "Feature",
+      geometry: { type: "Point", coordinates: measurePoints[1]! },
+      properties: {}
+    });
+    const distStr = measureDistanceKm !== null
+      ? (imperial ? `${(measureDistanceKm * 0.621371).toFixed(2)} mi` : `${measureDistanceKm.toFixed(2)} km`)
+      : "";
+    features.push({
+      type: "Feature",
+      geometry: {
+        type: "Point",
+        coordinates: [
+          (measurePoints[0]![0] + measurePoints[1]![0]) / 2,
+          (measurePoints[0]![1] + measurePoints[1]![1]) / 2
+        ]
+      },
+      properties: { label: distStr }
+    });
+  }
+
+  const geojson: GeoJSON.FeatureCollection = { type: "FeatureCollection", features };
+  map.addSource(SRC, { type: "geojson", data: geojson });
+
+  if (measurePoints.length === 2) {
+    map.addLayer({ id: LINE, type: "line", source: SRC, filter: ["==", ["geometry-type"], "LineString"], paint: { "line-color": "#f59e0b", "line-width": 2, "line-dasharray": [4, 2] } });
+    map.addLayer({
+      id: LABEL, type: "symbol", source: SRC, filter: ["has", "label"],
+      layout: { "text-field": ["get", "label"], "text-size": 14, "text-offset": [0, -1] },
+      paint: { "text-color": "#f59e0b", "text-halo-color": "#ffffff", "text-halo-width": 2 }
+    });
+  }
+  map.addLayer({ id: DOT, type: "circle", source: SRC, filter: ["==", ["geometry-type"], "Point"], paint: { "circle-radius": 4, "circle-color": "#f59e0b", "circle-stroke-width": 2, "circle-stroke-color": "#fff" } });
+
+  return cleanup;
+}, [measurePoints, measureDistanceKm, imperial, mapLoaded]);
+
+// ── live vehicles layer ────────────────────────────────────────────────────
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const SRC = "live-vehicles-src", LAYER = "live-vehicles-layer";
+  const cleanup = () => {
+    if (map.getLayer(LAYER)) map.removeLayer(LAYER);
+    if (map.getSource(SRC)) map.removeSource(SRC);
+  };
+  if (!showLiveVehicles) { cleanup(); return; }
+
+  const emptyFC: GeoJSON.FeatureCollection<GeoJSON.Point> = { type: "FeatureCollection", features: [] };
+  map.addSource(SRC, { type: "geojson", data: emptyFC });
+  map.addLayer({
+    id: LAYER, type: "circle", source: SRC,
+    paint: {
+      "circle-radius": 6,
+      "circle-color": "#ef4444",
+      "circle-stroke-color": "#ffffff",
+      "circle-stroke-width": 1.5,
+      "circle-opacity": 0.9,
+    },
+  });
+
+  map.on("mouseenter", LAYER, () => { map.getCanvas().style.cursor = "pointer"; });
+  map.on("mouseleave", LAYER, () => { map.getCanvas().style.cursor = ""; });
+
+  let popup: mapboxgl.Popup | null = null;
+  const onClick = (e: mapboxgl.MapMouseEvent & { features?: mapboxgl.MapboxGeoJSONFeature[] }) => {
+    const f = e.features?.[0];
+    if (!f) return;
+    const { routeId, label } = f.properties as { routeId: string; label: string };
+    const coords = (f.geometry as GeoJSON.Point).coordinates as [number, number];
+    popup?.remove();
+    popup = new mapboxgl.Popup({ closeButton: true, closeOnClick: true, offset: 10, className: "vehicle-popup" })
+      .setLngLat(coords)
+      .setHTML(
+        `<div style="font-family:sans-serif;font-size:12px;line-height:1.6;padding:2px 4px">` +
+        `<div style="font-weight:700;font-size:13px">Route ${routeId || "—"}</div>` +
+        `<div style="color:#666">Vehicle #${label || "—"}</div>` +
+        `</div>`
+      )
+      .addTo(map);
+  };
+  map.on("click", LAYER, onClick);
+
+  const fetchAndUpdate = async () => {
+    try {
+      const res = await fetch("/api/vehicles");
+      if (!res.ok) return;
+      const { vehicles } = await res.json() as { vehicles: Array<{ id: string; lat: number; lng: number; routeId?: string; label?: string }> };
+      const fc: GeoJSON.FeatureCollection<GeoJSON.Point> = {
+        type: "FeatureCollection",
+        features: vehicles.map((v) => ({
+          type: "Feature",
+          properties: { id: v.id, routeId: v.routeId ?? "", label: v.label ?? "" },
+          geometry: { type: "Point", coordinates: [v.lng, v.lat] },
+        })),
+      };
+      (map.getSource(SRC) as mapboxgl.GeoJSONSource | undefined)?.setData(fc);
+      setVehiclesUpdatedAt(Date.now());
+    } catch { /* network error — silently skip */ }
+  };
+
+  void fetchAndUpdate();
+  const interval = setInterval(() => void fetchAndUpdate(), 15_000);
+  return () => { clearInterval(interval); popup?.remove(); map.off("click", LAYER, onClick); cleanup(); };
+}, [showLiveVehicles, mapLoaded]);
+
+// ── generated route layer (re-renders when route or stops change)
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+
+  for (const id of ["generated-route-glow", "generated-route-outline", "generated-route-line", "generated-stops-dot"]) {
+    if (map.getLayer(id)) map.removeLayer(id);
+  }
+  for (const id of ["generated-route", "generated-stops"]) {
+    if (map.getSource(id)) map.removeSource(id);
+  }
+
+  if (!generatedRoute) return;
+
+  const activeStops = generatedRoute.stops.filter((s) => !disabledStops.has(s.name));
+  if (activeStops.length < 2) return;
+
+  map.addSource("generated-route", {
+    type: "geojson",
+    data: {
+      type: "Feature",
+      properties: {},
+      geometry: { type: "LineString", coordinates: activeStops.map((s) => s.coords) },
+    } as GeoJSON.Feature<GeoJSON.LineString>,
+  });
+
+  map.addSource("generated-stops", {
+    type: "geojson",
+    data: {
+      type: "FeatureCollection",
+      features: generatedRoute.stops.map((s) => ({
+        type: "Feature",
+        properties: { name: s.name, disabled: disabledStops.has(s.name) },
+        geometry: { type: "Point", coordinates: s.coords },
+      })),
+    } as GeoJSON.FeatureCollection<GeoJSON.Point>,
+  });
+
+  map.addLayer({
+    id: "generated-route-glow",
+    type: "line",
+    source: "generated-route",
+    layout: { "line-join": "round", "line-cap": "round" },
+    paint: {
+      "line-color": generatedRoute.color,
+      "line-width": 14,
+      "line-opacity": 0.18,
+      "line-blur": 8,
+    },
+  });
+
+  map.addLayer({
+    id: "generated-route-outline",
+    type: "line",
+    source: "generated-route",
+    layout: { "line-join": "round", "line-cap": "round" },
+    paint: { "line-color": "#ffffff", "line-width": 9, "line-opacity": 0.9 },
+  });
+
+  map.addLayer({
+    id: "generated-route-line",
+    type: "line",
+    source: "generated-route",
+    layout: { "line-join": "round", "line-cap": "round" },
+    paint: {
+      "line-color": generatedRoute.color,
+      "line-width": 5,
+      "line-dasharray": [3, 2],
+      "line-opacity": 1,
+    },
+  });
+
+  map.addLayer({
+    id: "generated-stops-dot",
+    type: "circle",
+    source: "generated-stops",
+    minzoom: 10,
+    paint: {
+      "circle-radius": 5,
+      "circle-color": ["case", ["==", ["get", "disabled"], true], "#22c55e", "#ffffff"],
+      "circle-stroke-color": [
+        "case",
+        ["==", ["get", "disabled"], true],
+        "#9ca3af",
+        generatedRoute.color,
+      ],
+      "circle-stroke-width": 2.5,
+      "circle-opacity": ["case", ["==", ["get", "disabled"], true], 0.4, 1],
+    },
+  });
+
+  map.on("click", "generated-route-line", () => setSelectedRoute(null));
+
+  map.on("click", "generated-stops-dot", (e) => {
+    const name = e.features?.[0]?.properties?.name as string | undefined;
+    if (!name) return;
+    setSelectedGeneratedStop((prev) => (prev === name ? null : name));
+    map.flyTo({ center: e.lngLat, zoom: Math.max(map.getZoom(), 13), duration: 400 });
+  });
+
+  map.on("mouseenter", "generated-stops-dot", () => { map.getCanvas().style.cursor = "pointer"; });
+  map.on("mouseleave", "generated-stops-dot", () => { map.getCanvas().style.cursor = ""; });
+
+  map.on("mouseenter", "generated-route-line", () => {
+    map.getCanvas().style.cursor = "pointer";
+    map.setPaintProperty("generated-route-line", "line-width", 8);
+  });
+
+  map.on("mouseleave", "generated-route-line", () => {
+    map.getCanvas().style.cursor = "";
+    map.setPaintProperty("generated-route-line", "line-width", 5);
+  });
+}, [generatedRoute, disabledStops, mapLoaded]);
+
+// consume hoveredId to avoid lint warning
+useEffect(() => {
+  void hoveredId;
+}, [hoveredId]);
+
+
+
+// ── Council preview: render animated multi-route layer ────────────────────
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+
+  const SRC_LINE = "council-preview-line";
+  const SRC_DOTS = "council-preview-dots";
+  const LYR_SHADOW = "council-preview-shadow";
+  const LYR_LINE = "council-preview-lyr";
+  const LYR_SHIMMER = "council-preview-shimmer";
+  const LYR_DOTS = "council-preview-lyr-dots";
+
+  if (shimmerRafRef.current !== null) {
+    cancelAnimationFrame(shimmerRafRef.current);
+    shimmerRafRef.current = null;
+  }
+
+  const validRoutes = (councilPreview ?? []).filter((r) => r.stops.length >= 2);
+  if (validRoutes.length === 0) {
+    for (const id of [LYR_SHADOW, LYR_SHIMMER, LYR_LINE, LYR_DOTS]) {
+      if (map.getLayer(id)) map.removeLayer(id);
+    }
+    for (const id of [SRC_LINE, SRC_DOTS]) {
+      if (map.getSource(id)) map.removeSource(id);
+    }
+    return;
+  }
+
+  const lineGeoJSON: GeoJSON.FeatureCollection = {
+    type: "FeatureCollection",
+    features: validRoutes.map((r) => ({
+      type: "Feature" as const,
+      geometry: { type: "LineString" as const, coordinates: r.stops.map((s) => s.coords) },
+      properties: { color: r.color },
+    })),
+  };
+  const dotsGeoJSON: GeoJSON.FeatureCollection = {
+    type: "FeatureCollection",
+    features: validRoutes.flatMap((r) =>
+      r.stops.map((s) => ({
+        type: "Feature" as const,
+        geometry: { type: "Point" as const, coordinates: s.coords },
+        properties: { name: s.name, color: r.color },
+      }))
+    ),
+  };
+
+  if (map.getSource(SRC_LINE)) {
+    (map.getSource(SRC_LINE) as mapboxgl.GeoJSONSource).setData(lineGeoJSON);
+    (map.getSource(SRC_DOTS) as mapboxgl.GeoJSONSource).setData(dotsGeoJSON);
+  } else {
+    map.addSource(SRC_LINE, { type: "geojson", data: lineGeoJSON });
+    map.addSource(SRC_DOTS, { type: "geojson", data: dotsGeoJSON });
+    map.addLayer({ id: LYR_SHADOW, type: "line", source: SRC_LINE, layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": ["get", "color"] as unknown as string, "line-width": 14, "line-opacity": 0.12, "line-blur": 6 } });
+    map.addLayer({ id: LYR_LINE, type: "line", source: SRC_LINE, layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": ["get", "color"] as unknown as string, "line-width": 5, "line-opacity": 0.75 } });
+    map.addLayer({ id: LYR_SHIMMER, type: "line", source: SRC_LINE, layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": 5, "line-opacity": 0, "line-dasharray": [3, 30] } });
+    map.addLayer({ id: LYR_DOTS, type: "circle", source: SRC_DOTS, minzoom: 10, paint: { "circle-radius": 5, "circle-color": "#fff", "circle-stroke-color": ["get", "color"] as unknown as string, "circle-stroke-width": 2.5, "circle-opacity": 0.9 } });
+  }
+
+  const animMap = map;
+  const PERIOD = 1800;
+  const DASH = 3;
+  const GAP = 30;
+  const TOTAL = DASH + GAP;
+  let start: number | null = null;
+  function animate(ts: number) {
+    if (!start) start = ts;
+    const t = ((ts - start) % PERIOD) / PERIOD;
+    const offset = t * TOTAL;
+    const pre = offset % TOTAL;
+    const pattern = pre < DASH
+      ? [0, pre, DASH - pre, GAP]
+      : [0, pre, DASH, GAP - (pre - DASH)];
+    if (animMap.getLayer(LYR_SHIMMER)) {
+      animMap.setPaintProperty(LYR_SHIMMER, "line-dasharray", pattern);
+      animMap.setPaintProperty(LYR_SHIMMER, "line-opacity", 0.55 + 0.2 * Math.sin(t * Math.PI * 2));
+    }
+    shimmerRafRef.current = requestAnimationFrame(animate);
+  }
+  shimmerRafRef.current = requestAnimationFrame(animate);
+
+  return () => {
+    if (shimmerRafRef.current !== null) cancelAnimationFrame(shimmerRafRef.current);
+  };
+}, [councilPreview, mapLoaded]);
+
+// ── tool-call map animations — callback ref (bypasses React batching) ─────
+useEffect(() => {
+  // Keep the callback ref updated whenever map readiness changes
+  onToolCallRef.current = (evt: ToolCallEvent) => {
+    const map = mapRef.current;
+    if (!map || !mapLoaded) return;
+    const { call_id: id, tool, input, result } = evt;
+
+    const SRC = "tool-anim-src";
+    if (!map.getSource(SRC)) {
+      map.addSource(SRC, { type: "geojson", data: { type: "FeatureCollection", features: [] } });
+      map.addLayer({ id: "tool-search-pulse", type: "circle", source: SRC, filter: ["==", ["get", "kind"], "search-center"], paint: { "circle-radius": 0, "circle-color": "transparent", "circle-stroke-color": "#ef4444", "circle-stroke-width": 2.5, "circle-stroke-opacity": 0.85 } });
+      map.addLayer({ id: "tool-search-stops", type: "circle", source: SRC, filter: ["==", ["get", "kind"], "search-stop"], paint: { "circle-radius": 5, "circle-color": "#ef4444", "circle-opacity": 0, "circle-stroke-color": "#fff", "circle-stroke-width": 1.5 } });
+      map.addLayer({ id: "tool-snap-line", type: "line", source: SRC, filter: ["==", ["get", "kind"], "snap-line"], paint: { "line-color": "#f59e0b", "line-width": 2, "line-opacity": 0.9, "line-dasharray": [4, 4] } });
+      map.addLayer({ id: "tool-snap-from", type: "circle", source: SRC, filter: ["==", ["get", "kind"], "snap-from"], paint: { "circle-radius": 6, "circle-color": "transparent", "circle-stroke-color": "#f59e0b", "circle-stroke-width": 2.5 } });
+      map.addLayer({ id: "tool-snap-to", type: "circle", source: SRC, filter: ["==", ["get", "kind"], "snap-to"], paint: { "circle-radius": 7, "circle-color": "#f59e0b", "circle-opacity": 0, "circle-stroke-color": "#fff", "circle-stroke-width": 2 } });
+      map.addLayer({ id: "tool-transfer-pulse", type: "circle", source: SRC, filter: ["==", ["get", "kind"], "transfer"], paint: { "circle-radius": 14, "circle-color": "transparent", "circle-stroke-color": "#7c3aed", "circle-stroke-width": 2.5, "circle-stroke-opacity": 0 } });
+    }
+
+    const getFeats = () => toolAnimFeaturesRef.current;
+    const setFeats = (f: GeoJSON.Feature[]) => {
+      toolAnimFeaturesRef.current = f;
+      (map.getSource(SRC) as mapboxgl.GeoJSONSource)?.setData({ type: "FeatureCollection", features: f });
+    };
+    const removeById = (cid: string) => setFeats(getFeats().filter(f => f.properties?.call_id !== cid));
+
+    const existingRaf = toolAnimRafsRef.current.get(id);
+    if (existingRaf !== undefined) cancelAnimationFrame(existingRaf);
+    const existingTimeout = toolAnimTimeoutsRef.current.get(id);
+    if (existingTimeout !== undefined) clearTimeout(existingTimeout);
+
+    if (tool === "search_stops_near_point") {
+      if (result === null) {
+        setFeats([...getFeats().filter(f => f.properties?.call_id !== id), { type: "Feature", geometry: { type: "Point", coordinates: [input.lon, input.lat] }, properties: { kind: "search-center", call_id: id } }]);
+        let start: number | null = null;
+        const animate = (ts: number) => {
+          if (!start) start = ts;
+          const prog = Math.min((ts - start) / 700, 1);
+          const ease = 1 - Math.pow(1 - prog, 3);
+          if (map.getLayer("tool-search-pulse")) { map.setPaintProperty("tool-search-pulse", "circle-radius", ease * 55); map.setPaintProperty("tool-search-pulse", "circle-stroke-opacity", (1 - ease) * 0.85); }
+          if (prog < 1) toolAnimRafsRef.current.set(id, requestAnimationFrame(animate));
+        };
+        toolAnimRafsRef.current.set(id, requestAnimationFrame(animate));
+      } else {
+        const stops = (result as { lon: number; lat: number; stop_name?: string }[] | null) ?? [];
+        setFeats([...getFeats().filter(f => f.properties?.call_id !== id), ...stops.slice(0, 8).map(s => ({ type: "Feature" as const, geometry: { type: "Point" as const, coordinates: [s.lon, s.lat] }, properties: { kind: "search-stop", call_id: id } }))]);
+        let start: number | null = null;
+        const animate = (ts: number) => { if (!start) start = ts; const p = Math.min((ts - start) / 400, 1); if (map.getLayer("tool-search-stops")) map.setPaintProperty("tool-search-stops", "circle-opacity", p * 0.85); if (p < 1) toolAnimRafsRef.current.set(id, requestAnimationFrame(animate)); };
+        toolAnimRafsRef.current.set(id, requestAnimationFrame(animate));
+        toolAnimTimeoutsRef.current.set(id, setTimeout(() => { if (map.getLayer("tool-search-pulse")) map.setPaintProperty("tool-search-pulse", "circle-radius", 0); if (map.getLayer("tool-search-stops")) map.setPaintProperty("tool-search-stops", "circle-opacity", 0); removeById(id); }, 2500));
+      }
+    } else if (tool === "snap_to_nearest_stop") {
+      if (result === null) {
+        setFeats([...getFeats().filter(f => f.properties?.call_id !== id), { type: "Feature", geometry: { type: "Point", coordinates: [input.lon, input.lat] }, properties: { kind: "snap-from", call_id: id } }]);
+      } else {
+        const snap = result as { lon: number; lat: number } | null;
+        if (!snap) { removeById(id); return; }
+        setFeats([...getFeats().filter(f => f.properties?.call_id !== id), { type: "Feature", geometry: { type: "LineString", coordinates: [[input.lon, input.lat], [snap.lon, snap.lat]] }, properties: { kind: "snap-line", call_id: id } }, { type: "Feature", geometry: { type: "Point", coordinates: [input.lon, input.lat] }, properties: { kind: "snap-from", call_id: id } }, { type: "Feature", geometry: { type: "Point", coordinates: [snap.lon, snap.lat] }, properties: { kind: "snap-to", call_id: id } }]);
+        let start: number | null = null;
+        const animate = (ts: number) => { if (!start) start = ts; const t = ((ts - start) % 900) / 900; const offset = t * 8; const pre = offset % 8; const pattern = pre < 4 ? [0, pre, 4 - pre, 4] : [0, pre, 4, 4 - (pre - 4)]; if (map.getLayer("tool-snap-line")) map.setPaintProperty("tool-snap-line", "line-dasharray", pattern); if (map.getLayer("tool-snap-to")) map.setPaintProperty("tool-snap-to", "circle-opacity", 0.5 + 0.4 * Math.sin(t * Math.PI * 2)); toolAnimRafsRef.current.set(id, requestAnimationFrame(animate)); };
+        toolAnimRafsRef.current.set(id, requestAnimationFrame(animate));
+        toolAnimTimeoutsRef.current.set(id, setTimeout(() => { const raf = toolAnimRafsRef.current.get(id); if (raf !== undefined) { cancelAnimationFrame(raf); toolAnimRafsRef.current.delete(id); } if (map.getLayer("tool-snap-line")) { map.setPaintProperty("tool-snap-line", "line-opacity", 0); setTimeout(() => { if (map.getLayer("tool-snap-line")) map.setPaintProperty("tool-snap-line", "line-opacity", 0.9); }, 50); } if (map.getLayer("tool-snap-to")) map.setPaintProperty("tool-snap-to", "circle-opacity", 0); removeById(id); }, 1800));
+      }
+    } else if (tool === "check_transfer_at_location") {
+      const stops = (result as { lon: number; lat: number }[] | null) ?? [];
+      if (stops.length === 0) return;
+      const feats: GeoJSON.Feature[] = stops.slice(0, 5).map((s, i) => ({ type: "Feature", geometry: { type: "Point", coordinates: [s.lon, s.lat] }, properties: { kind: "transfer", call_id: `${id}-${i}` } }));
+      setFeats([...getFeats().filter(f => !(f.properties?.call_id as string)?.startsWith(id)), ...feats]);
+      let start: number | null = null;
+      const animate = (ts: number) => { if (!start) start = ts; const pulse = Math.abs(Math.sin(((ts - start) % 1000) / 1000 * Math.PI)); if (map.getLayer("tool-transfer-pulse")) { map.setPaintProperty("tool-transfer-pulse", "circle-radius", 8 + pulse * 14); map.setPaintProperty("tool-transfer-pulse", "circle-stroke-opacity", pulse * 0.85); } toolAnimRafsRef.current.set(id, requestAnimationFrame(animate)); };
+      toolAnimRafsRef.current.set(id, requestAnimationFrame(animate));
+      toolAnimTimeoutsRef.current.set(id, setTimeout(() => { const raf = toolAnimRafsRef.current.get(id); if (raf !== undefined) { cancelAnimationFrame(raf); toolAnimRafsRef.current.delete(id); } if (map.getLayer("tool-transfer-pulse")) map.setPaintProperty("tool-transfer-pulse", "circle-stroke-opacity", 0); setFeats(getFeats().filter(f => !(f.properties?.call_id as string)?.startsWith(id))); }, 2000));
+    }
+  };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+}, [mapLoaded]);
+
+// ── clean up tool animations when council closes ───────────────────────────
+useEffect(() => {
+  if (!councilOpen) {
+    toolAnimRafsRef.current.forEach((raf) => cancelAnimationFrame(raf));
+    toolAnimRafsRef.current.clear();
+    toolAnimTimeoutsRef.current.forEach((t) => clearTimeout(t));
+    toolAnimTimeoutsRef.current.clear();
+    toolAnimFeaturesRef.current = [];
+    const map = mapRef.current;
+    if (map) {
+      for (const lyr of ["tool-search-pulse", "tool-search-stops", "tool-snap-line", "tool-snap-from", "tool-snap-to", "tool-transfer-pulse"]) {
+        if (map.getLayer(lyr)) map.removeLayer(lyr);
+      }
+      if (map.getSource("tool-anim-src")) map.removeSource("tool-anim-src");
+    }
+  }
+}, [councilOpen]);
+
+// ── add map layers for newly created custom lines
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  routes.forEach((route, routeIdx) => {
+    if (map.getSource(`route-${route.id}`)) return; // already added
+    map.addSource(`route-${route.id}`, { type: "geojson", lineMetrics: true, data: route.stops.length >= 2 ? routeToGeoJSON(route) : routeToGeoJSON(route) });
+    map.addSource(`stops-${route.id}`, { type: "geojson", data: stopsToGeoJSON(route) });
+    const sc = route.type === "lrt";
+    const bus = route.type === "bus";
+    map.addLayer({ id: `route-shadow-${route.id}`, type: "line", source: `route-${route.id}`, layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": route.color, "line-width": bus ? 1.5 : sc ? 3 : 6, "line-opacity": bus ? 0.05 : sc ? 0.08 : 0.12, "line-blur": bus ? 2 : sc ? 3 : 4 } });
+    if (!bus && !sc) map.addLayer({ id: `route-outline-${route.id}`, type: "line", source: `route-${route.id}`, layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": darkenColor(route.color), "line-width": 7, "line-opacity": 0.9, "line-trim-offset": [0, 1] } });
+    map.addLayer({ id: `route-line-${route.id}`, type: "line", source: `route-${route.id}`, layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": route.color, "line-width": bus ? 1 : sc ? 2 : 4, "line-opacity": bus ? 0.7 : sc ? 0.85 : 1, "line-trim-offset": [0, 1] } });
+    animateLineDraw(route.id, routeIdx * 50, bus, sc);
+    map.addLayer({ id: `route-shimmer-${route.id}`, type: "line", source: `route-${route.id}`, layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#ffffff", "line-width": bus ? 1 : sc ? 2 : 4, "line-opacity": 0 } });
+    map.addLayer({ id: `stops-ring-${route.id}`, type: "circle", source: `stops-${route.id}`, minzoom: sc ? 12 : 11, paint: { "circle-radius": bus ? 2 : sc ? 3.5 : 6, "circle-color": route.color, "circle-opacity": 0.25, "circle-stroke-width": 0 } });
+    map.addLayer({ id: `stops-selected-${route.id}`, type: "circle", source: `stops-${route.id}`, minzoom: 9, filter: ["==", ["get", "name"], "__none__"], paint: { "circle-radius": bus ? 3.5 : sc ? 5 : 9, "circle-color": route.color, "circle-opacity": 0.5, "circle-stroke-width": bus ? 1 : sc ? 1.5 : 2, "circle-stroke-color": "#ffffff" } });
+    map.addLayer({ id: `stops-dot-${route.id}`, type: "circle", source: `stops-${route.id}`, minzoom: sc ? 12 : 11, paint: { "circle-radius": bus ? 1.5 : sc ? 2 : 3.5, "circle-color": "#ffffff", "circle-stroke-color": route.color, "circle-stroke-width": bus ? 1 : sc ? 1.5 : 2 } });
+    // Underground tunnel overlay
+    map.addSource(`underground-${route.id}`, { type: "geojson", data: undergroundToGeoJSON(route) });
+    map.addLayer({ id: `underground-line-${route.id}`, type: "line", source: `underground-${route.id}`, layout: { "line-join": "round", "line-cap": "round" }, paint: { "line-color": "#1e1e2e", "line-width": bus ? 1.5 : sc ? 3 : 7, "line-opacity": 0.55, "line-dasharray": [2, 2] } });
+    // Portal markers
+    map.addSource(`portals-${route.id}`, { type: "geojson", data: portalsToGeoJSON(route) });
+    map.addLayer({ id: `portals-dot-${route.id}`, type: "circle", source: `portals-${route.id}`, paint: { "circle-radius": 5, "circle-color": "#1e1e2e", "circle-stroke-color": "#ffffff", "circle-stroke-width": 1.5, "circle-opacity": 0.8 } });
+    map.on("click", `route-line-${route.id}`, () => { const cur = routesRef.current.find(r => r.id === route.id) ?? route; setSelectedRoute(cur); setSelectedStop(null); });
+    map.on("mouseenter", `route-line-${route.id}`, () => { map.getCanvas().style.cursor = "pointer"; map.setPaintProperty(`route-line-${route.id}`, "line-width", bus ? 2 : sc ? 3 : 6); });
+    map.on("mouseleave", `route-line-${route.id}`, () => { map.getCanvas().style.cursor = ""; map.setPaintProperty(`route-line-${route.id}`, "line-width", bus ? 1 : sc ? 2 : 4); });
+    map.on("click", `stops-dot-${route.id}`, (e) => {
+      if (didDragStopRef.current) { didDragStopRef.current = false; return; }
+      const name = e.features?.[0]?.properties?.name as string | undefined;
+      if (!name) return;
+      e.originalEvent.stopPropagation();
+      if (drawModeRef.current === "select") {
+        const key = `${name}::${route.id}`;
+        const next = new Set(selectedStationsRef.current);
+        if (next.has(key)) next.delete(key); else next.add(key);
+        selectedStationsRef.current = next;
+        setSelectedStations(new Set(next));
+        return;
+      }
+      setStationPopup({ name, routeId: route.id, x: e.point.x, y: e.point.y, coords: [e.lngLat.lng, e.lngLat.lat] });
+      setSelectedRoute(routesRef.current.find(r => r.id === route.id) ?? route);
+      setSelectedStop(name);
+    });
+    map.on("mouseenter", `stops-dot-${route.id}`, () => { map.getCanvas().style.cursor = "pointer"; });
+    map.on("mouseleave", `stops-dot-${route.id}`, () => { map.getCanvas().style.cursor = ""; });
+  });
+}, [routes, mapLoaded]);
+
+// ── drag-to-reposition stops while in edit mode
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !addStationToLine) return;
+
+  const lineId = addStationToLine;
+  const layerId = `stops-dot-${lineId}`;
+  if (!map.getLayer(layerId)) return;
+
+  let dragging: { name: string; coords: [number, number] } | null = null;
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const onMouseDown = (e: mapboxgl.MapMouseEvent & { features?: any[] }) => {
+    const name = e.features?.[0]?.properties?.name as string | undefined;
+    if (!name) return;
+    // Allow dragging any stop (all routes are now editable)
+    const route = routesRef.current.find((r) => r.id === lineId);
+    if (!route) return;
+    e.preventDefault();
+    dragging = { name, coords: [e.lngLat.lng, e.lngLat.lat] };
+    map.dragPan.disable();
+    map.getCanvas().style.cursor = "grabbing";
+  };
+
+  const onMouseMove = (e: mapboxgl.MapMouseEvent) => {
+    if (!dragging) return;
+    const newCoords: [number, number] = [e.lngLat.lng, e.lngLat.lat];
+    dragging.coords = newCoords;
+    // Update map sources directly — no React re-render for smooth dragging
+    const route = routesRef.current.find((r) => r.id === lineId);
+    if (!route) return;
+    const allStops = route.stops.map((s) => s.name === dragging!.name ? { ...s, coords: newCoords } : s);
+    const stopSrc = map.getSource(`stops-${lineId}`) as mapboxgl.GeoJSONSource | undefined;
+    if (stopSrc) stopSrc.setData(stopsToGeoJSON({ ...route, stops: allStops }));
+    const lineSrc = map.getSource(`route-${lineId}`) as mapboxgl.GeoJSONSource | undefined;
+    if (lineSrc && allStops.length >= 2) lineSrc.setData(routeToGeoJSON({ ...route, stops: allStops, shape: undefined }));
+    map.getCanvas().style.cursor = "grabbing";
+  };
+
+  const onMouseUp = () => {
+    if (!dragging) return;
+    const { name, coords } = dragging;
+    dragging = null;
+    map.dragPan.enable();
+    map.getCanvas().style.cursor = "";
+    didDragStopRef.current = true;
+    snapshotHistory();
+    setRoutes((prev) =>
+      prev.map((r) => r.id === lineId ? { ...r, shape: undefined, stops: r.stops.map((s) => s.name === name ? { ...s, coords } : s) } : r)
+    );
+  };
+
+  const onEnter = () => { if (!dragging) map.getCanvas().style.cursor = "grab"; };
+  const onLeave = () => { if (!dragging) map.getCanvas().style.cursor = ""; };
+
+  map.on("mousedown", layerId, onMouseDown);
+  map.on("mousemove", onMouseMove);
+  map.on("mouseup", onMouseUp);
+  map.on("mouseenter", layerId, onEnter);
+  map.on("mouseleave", layerId, onLeave);
+
+  return () => {
+    map.off("mousedown", layerId, onMouseDown);
+    map.off("mousemove", onMouseMove);
+    map.off("mouseup", onMouseUp);
+    map.off("mouseenter", layerId, onEnter);
+    map.off("mouseleave", layerId, onLeave);
+    map.dragPan.enable();
+  };
+}, [addStationToLine, mapLoaded]);
+
+if (!TOKEN) {
+  return (
+    <div className="flex h-full w-full items-center justify-center bg-stone-100">
+      <p className="text-center">
+        <span className="block text-base font-semibold text-red-500">Mapbox token missing</span>
+        <span className="mt-1 block text-sm text-stone-500">
+          Set{" "}
+          <code className="rounded bg-stone-200 px-1 text-stone-700">
+            NEXT_PUBLIC_MAPBOX_TOKEN
+          </code>{" "}
+          in <code className="rounded bg-stone-200 px-1 text-stone-700">.env</code>
+        </span>
+      </p>
+    </div>
+  );
+}
+
+const showGeneratedPanel = !!generatedRoute && !selectedRoute;
+const hasSelection = hasBoundary || selectedNeighbourhoods.size > 0 || selectedStations.size > 0;
+
+function handleExport() {
+  void (async () => {
+    setExportProgress(0);
+    try {
+      const JSZip = (await import("jszip")).default;
+      const { generateGTFS } = await import("~/lib/gtfs");
+      const { validateGTFS } = await import("~/lib/gtfs-validate");
+      const files = generateGTFS(routes);
+      const result = validateGTFS(files);
+      const zip = new JSZip();
+      for (const [name, content] of Object.entries(files)) {
+        zip.file(name, content);
+      }
+      const blob = await zip.generateAsync(
+        { type: "blob", compression: "DEFLATE" },
+        ({ percent }) => setExportProgress(Math.round(percent)),
+      );
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "transit-plan-gtfs.zip";
+      a.click();
+      URL.revokeObjectURL(url);
+      setValidationResult({ result, context: "export" });
+    } finally {
+      setExportProgress(null);
+    }
+  })();
+}
+
+function handleImport() {
+  const input = document.createElement("input");
+  input.type = "file";
+  input.accept = ".zip,.json,application/zip,application/json";
+  input.onchange = () => {
+    const file = input.files?.[0];
+    if (!file) return;
+    setPendingImportFile(file);
+  };
+  input.click();
+}
+
+function removeCustomLineFromMap(routeId: string) {
+  const map = mapRef.current;
+  if (!map) return;
+  [`route-shadow-${routeId}`, `route-outline-${routeId}`, `route-line-${routeId}`, `stops-ring-${routeId}`, `stops-selected-${routeId}`, `stops-dot-${routeId}`, `underground-line-${routeId}`, `portals-dot-${routeId}`].forEach((id) => {
+    if (map.getLayer(id)) map.removeLayer(id);
+  });
+  [`route-${routeId}`, `stops-${routeId}`, `underground-${routeId}`, `portals-${routeId}`].forEach((id) => {
+    if (map.getSource(id)) map.removeSource(id);
+  });
+}
+
+function confirmImport(file: File, merge: boolean) {
+  setPendingImportFile(null);
+
+  if (!merge) {
+    // Replace: remove all existing custom line layers/sources from the map before replacing state
+    for (const route of routes) removeCustomLineFromMap(route.id);
+  }
+
+  const applyRoutes = (incoming: Route[]) => {
+    if (merge) {
+      setRoutes((prev) => {
+        // Imported routes win on ID conflict; remove stale map layers for replaced IDs
+        const incomingIds = new Set(incoming.map((r) => r.id));
+        for (const r of prev) {
+          if (incomingIds.has(r.id)) removeCustomLineFromMap(r.id);
+        }
+        const kept = prev.filter((r) => !incomingIds.has(r.id));
+        return [...kept, ...incoming];
+      });
+    } else {
+      setRoutes(incoming);
+    }
+  };
+
+  if (file.name.endsWith(".zip")) {
+    void (async () => {
+      try {
+        const JSZip = (await import("jszip")).default;
+        const { importGTFS } = await import("~/lib/gtfs-import");
+        const { validateGTFS } = await import("~/lib/gtfs-validate");
+        const zip = await JSZip.loadAsync(file).catch(() => {
+          throw new Error("Could not read ZIP file. Make sure the file is a valid .zip archive.");
+        });
+
+        // Extract raw file strings for validation
+        const gtfsFileNames = [
+          "agency.txt", "routes.txt", "trips.txt", "stop_times.txt",
+          "stops.txt", "shapes.txt", "calendar.txt", "calendar_dates.txt",
+        ];
+        const gtfsFiles: Record<string, string> = {};
+        for (const name of gtfsFileNames) {
+          const entry = zip.file(name);
+          if (entry) gtfsFiles[name] = await entry.async("string");
+        }
+        const validation = validateGTFS(gtfsFiles);
+
+        if (!validation.valid) {
+          // Block import, show validation errors
+          setValidationResult({ result: validation, context: "import" });
+          return;
+        }
+
+        const importedRoutes = await importGTFS(zip);
+        applyRoutes(importedRoutes);
+
+        // Show warnings (if any) after successful import
+        if (validation.issues.length > 0) {
+          setValidationResult({ result: validation, context: "import" });
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Unknown error while importing GTFS.";
+        setImportError(msg);
+      }
+    })();
+  } else {
+    const reader = new FileReader();
+    reader.onload = (e) => {
+      try {
+        const parsed = JSON.parse(e.target?.result as string) as {
+          customLines?: Route[];
+          routes?: Route[];
+        };
+        applyRoutes(parsed.routes ?? parsed.customLines ?? []);
+      } catch {
+        setImportError("Could not parse the JSON file. Make sure it was exported from this app.");
+      }
+    };
+    reader.readAsText(file);
+  }
+}
+
+return (
+  <div className="relative h-full w-full">
+    <div ref={containerRef} className="h-full w-full" />
+
+    {/* Lines legend + neighbourhood panel — top left */}
+    <div className="absolute top-6 left-6 flex flex-col pointer-events-auto" style={{ maxHeight: "calc(100vh - 48px)" }}>
+      <div className="rounded-xl border border-[#D7D7D7] bg-white dark:bg-stone-900 dark:border-stone-700 shadow-sm w-64 flex flex-col overflow-hidden shrink-0" style={experimentalFeatures ? { height: linesHeight } : { maxHeight: "calc(100vh - 96px)" }}>
+        {/* sticky header */}
+        <div className="px-4 pt-4 pb-2 shrink-0">
+          <div className="flex items-center justify-between">
+            <p className="text-lg font-bold text-stone-800 dark:text-stone-100">Lines</p>
+            {selectedStop && selectedRoute && (
+              <span className="flex items-center gap-1.5 rounded-full bg-stone-100 dark:bg-stone-800 px-2 py-0.5 text-[10px] font-semibold text-stone-600 dark:text-stone-300 animate-pulse">
+                <span className="h-1.5 w-1.5 rounded-full" style={{ background: selectedRoute.color }} />
+                selected
+              </span>
+            )}
+          </div>
+          {selectedStop && selectedRoute && (
+            <p className="mt-1 text-xs font-medium truncate" style={{ color: selectedRoute.color }}>
+              📍 {selectedStop}
+            </p>
+          )}
+        </div>
+        {/* scrollable content */}
+        <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
+          {/* ── Lines sections: grouped by type, custom lines merged in */}
+          {(
+            [
+              { key: "subway", label: "Subway / LRT", types: ["subway", "lrt"] as Route["type"][] },
+              { key: "bus", label: "Bus", types: ["bus"] as Route["type"][] },
+            ]
+          ).map(({ key, label, types }) => {
+            const isBusSection = types.includes("bus");
+            const baseRoutes = isBusSection
+              ? activeBusRoutes.filter((r) => types.includes(r.type)).map((r) => routes.find((er) => er.id === r.id) ?? r)
+              : (useImportedMetro ? [] : BUS_ROUTES.filter((r) => types.includes(r.type)).map((r) => routes.find((er) => er.id === r.id) ?? r));
+            const sectionRoutes = [
+              ...baseRoutes,
+              ...routes.filter((r) => types.includes(r.type) && !baseRoutes.some((br) => br.id === r.id)),
+            ];
+            if (sectionRoutes.length === 0) return null;
+            const allHidden = sectionRoutes.every((r) => hiddenRoutes.has(r.id));
+            const collapsed = collapsedSections[key] ?? false;
+            return (
+              <div key={key} className="mb-2">
+                <div className="flex items-center gap-1 mb-1">
+                  <button
+                    onClick={() => setCollapsedSections((prev) => ({ ...prev, [key]: !collapsed }))}
+                    className="flex items-center gap-1 flex-1 text-left"
+                  >
+                    <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-stone-400 transition-transform shrink-0 ${collapsed ? "-rotate-90" : ""}`}>
+                      <path d="M2 3l3 4 3-4H2z" />
+                    </svg>
+                    <span className="text-xs font-semibold text-stone-500 uppercase tracking-wide">{label}</span>
+                  </button>
+                  <button
+                    title={allHidden ? "Show all" : "Hide all"}
+                    onClick={() => setHiddenRoutes((prev) => {
+                      const next = new Set(prev);
+                      if (allHidden) sectionRoutes.forEach((r) => next.delete(r.id));
+                      else sectionRoutes.forEach((r) => next.add(r.id));
+                      return next;
+                    })}
+                    className="p-0.5 text-stone-400 hover:text-stone-700 transition-colors"
+                  >
+                    {allHidden ? (
+                      <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+                      </svg>
+                    ) : (
+                      <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                        <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+                      </svg>
+                    )}
+                  </button>
+                </div>
+                {!collapsed && (
+                  <ul className="space-y-0.5 pl-4">
+                    {sectionRoutes.map((r) => {
+                      const isActive = addStationToLine === r.id;
+                      const isHidden = hiddenRoutes.has(r.id);
+                      const inRoutesState = routes.some((route) => route.id === r.id);
+                      const promoteIfNeeded = () => {
+                        if (!inRoutesState) {
+                          const busRoute = activeBusRoutes.find((br) => br.id === r.id);
+                          if (busRoute) setRoutes((prev) => [...prev, { ...busRoute }]);
+                        }
+                      };
+                      return (
+                        <li
+                          key={r.id}
+                          className="group"
+                          ref={(el) => {
+                            if (selectedRoute?.id === r.id && el) {
+                              el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+                            }
+                          }}
+                        >
+                          {/* Highlight row when this route is selected via map click */}
+                          <div
+                            className={`flex items-center gap-2 rounded-lg px-1 py-0.5 transition-all ${selectedRoute?.id === r.id
+                                ? "bg-stone-50 dark:bg-stone-800 ring-1"
+                                : ""
+                              }`}
+                            style={selectedRoute?.id === r.id ? { borderLeft: `3px solid ${r.color}`, paddingLeft: "6px" } : {}}
+                          >
+                            <button
+                              title={isActive ? "Deselect line" : "Select to add stations"}
+                              onClick={() => {
+                                if (!isActive) {
+                                  handleSetDrawMode("normal");
+                                  snapshotHistory();
+                                  // Auto-show the route if it's hidden
+                                  if (isHidden) setHiddenRoutes((prev) => { const next = new Set(prev); next.delete(r.id); return next; });
+                                  promoteIfNeeded();
+                                }
+                                setAddStationToLine(isActive ? null : r.id);
+                              }}
+                              className={`flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1 transition-all ${isActive ? "ring-2 ring-offset-1" : isHidden ? "opacity-30" : "opacity-60 hover:opacity-100"}`}
+                              style={{ background: r.color, ...(isActive ? { outline: `2px solid ${r.color}`, outlineOffset: "2px" } : {}) }}
+                            >
+                              <span className="text-[11px] font-bold leading-none whitespace-nowrap" style={{ color: r.textColor ?? "#ffffff" }}>{r.shortName}</span>
+                            </button>
+                            <button
+                              className={`flex-1 truncate text-left text-sm transition-colors ${isActive ? "font-semibold text-stone-900" : isHidden ? "text-stone-300" : "text-stone-600 hover:text-stone-900"}`}
+                              onClick={() => setSelectedRoute(r)}
+                            >{r.name}</button>
+                            <div className={`flex items-center overflow-hidden transition-[max-width] duration-150 ${isActive ? "max-w-16" : "max-w-0 group-hover:max-w-16"}`}>
+                              <button
+                                title={isActive ? "Stop editing" : "Edit line"}
+                                onClick={() => {
+                                  if (!isActive) {
+                                    handleSetDrawMode("normal");
+                                    snapshotHistory();
+                                    if (isHidden) setHiddenRoutes((prev) => { const next = new Set(prev); next.delete(r.id); return next; });
+                                    promoteIfNeeded();
+                                  }
+                                  setAddStationToLine(isActive ? null : r.id);
+                                }}
+                                className={`p-0.5 transition-opacity ${isActive ? "opacity-100 text-stone-700" : "opacity-0 group-hover:opacity-100 text-stone-300 hover:text-stone-600"}`}
+                              >
+                                <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d="M8.5 1.5l2 2L4 10H2v-2L8.5 1.5z" /></svg>
+                              </button>
+                              <button
+                                title={isHidden ? "Show" : "Hide"}
+                                onClick={() => setHiddenRoutes((prev) => { const next = new Set(prev); isHidden ? next.delete(r.id) : next.add(r.id); return next; })}
+                                className="opacity-0 group-hover:opacity-100 p-0.5 text-stone-300 hover:text-stone-600 transition-opacity"
+                              >
+                                {isHidden ? (
+                                  <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><path d="M1 1l10 10M5 5.2A2 2 0 0 0 6.8 7M3.2 3.3C2.2 4 1.4 4.9 1 6c1 2 3 3.5 5 3.5a6 6 0 0 0 2.4-.5M4.5 1.7A6 6 0 0 1 6 1.5c2 0 4 1.5 5 3.5-.4.8-.9 1.4-1.5 2" /></svg>
+                                ) : (
+                                  <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><path d="M1 6c1-2 3-3.5 5-3.5S10 4 11 6c-1 2-3 3.5-5 3.5S2 8 1 6z" /><circle cx="6" cy="6" r="1.8" /></svg>
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                          {/* Selected stop indicator under the route row */}
+                          {selectedRoute?.id === r.id && selectedStop && (
+                            <div className="ml-7 mt-0.5 mb-1 flex items-center gap-1.5">
+                              <span className="h-1.5 w-1.5 rounded-full animate-pulse shrink-0" style={{ background: r.color }} />
+                              <span className="text-[11px] truncate font-medium" style={{ color: r.color }}>
+                                {selectedStop}
+                              </span>
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </div>
+            );
+          })}
+
+          {generatedRoute && (
+            <div className="mt-1 border-t border-stone-100 pt-2">
+              <li
+                className="flex cursor-pointer items-center gap-2 text-sm text-stone-600 hover:text-stone-900 list-none"
+                onClick={() => setSelectedRoute(null)}
+              >
+                <span className="h-2 w-4 shrink-0 rounded-full" style={{ background: generatedRoute.color }} />
+                <span className="truncate">{generatedRoute.name}</span>
+              </li>
+            </div>
+          )}
+        </div>
+        {/* sticky footer — always visible */}
+        <div className="shrink-0 px-4 pb-4 pt-2 border-t border-stone-100 space-y-1.5">
+          <label className="flex items-center justify-between rounded-lg border border-stone-200 px-2 py-1.5 text-xs text-stone-600">
+            <span className="font-medium">Bus Data</span>
+            <select
+              value={busDataMode}
+              onChange={(e) => setBusDataMode(e.target.value as "archive" | "builtin")}
+              className="rounded border border-stone-200 bg-white px-1.5 py-0.5 text-xs text-stone-700"
+            >
+              <option value="archive" disabled={archiveBusRoutes.length === 0}>Archive</option>
+              <option value="builtin">Built-in</option>
+            </select>
+          </label>
+          <button
+            onClick={() => setShowNewLineModal(true)}
+            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-stone-900 py-2 text-sm font-semibold text-white hover:bg-stone-700 transition-colors"
+          >
+            <span className="text-base leading-none">+</span>
+            New Line
+          </button>
+          {/* {advancedMode && (
+            // <button
+            //   onClick={() => setShowGameMode(true)}
+            //   className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-100 transition-colors"
+            // >
+            //   🎮 Game Mode
+            // </button>
+          )} */}
+        </div>
+      </div>
+
+      {experimentalFeatures && (
+        <div
+          className="h-2.5 flex items-center justify-center group shrink-0 cursor-row-resize"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            const startY = e.clientY;
+            const startH = linesHeightRef.current;
+            const containerH = window.innerHeight - 60;
+            const onMove = (ev: MouseEvent) => {
+              const next = Math.max(80, Math.min(containerH - 80, startH + ev.clientY - startY));
+              linesHeightRef.current = next;
+              setLinesHeight(next);
+            };
+            const onUp = () => {
+              document.removeEventListener("mousemove", onMove);
+              document.removeEventListener("mouseup", onUp);
+            };
+            document.addEventListener("mousemove", onMove);
+            document.addEventListener("mouseup", onUp);
+          }}
+        >
+          <div className="h-1 w-8 rounded-full bg-stone-200 group-hover:bg-stone-400 transition-colors" />
+        </div>
+      )}
+
+      {experimentalFeatures && (
+        <ExperimentalPanel
+          routes={routes}
+          hiddenRoutes={hiddenRoutes}
+          selectedRoute={selectedRoute}
+          stationPopulations={stationPopulations}
+          showCoverageZones={showCoverageZones}
+          onToggleCoverageZones={setShowCoverageZones}
+          showServiceHeatmap={showServiceHeatmap}
+          onToggleServiceHeatmap={setShowServiceHeatmap}
+          onZoomToCity={(lat, lng, zoom) => mapRef.current?.flyTo({ center: [lng, lat], zoom: zoom ?? 11, duration: 1200 })}
+          style={{ maxHeight: `calc(100vh - 48px - ${linesHeight}px - 10px)` }}
+          isochroneOrigin={isochroneOrigin}
+          onSetIsochroneOrigin={setIsochroneOrigin}
+          isochroneMinutes={isochroneMinutes}
+          onSetIsochroneMinutes={setIsochroneMinutes}
+          showCatchment={showCatchment}
+          onToggleCatchment={setShowCatchment}
+          catchmentRadius={catchmentRadius}
+          onSetCatchmentRadius={setCatchmentRadius}
+          showDisruption={showDisruption}
+          onToggleDisruption={setShowDisruption}
+          disruptionRadius={disruptionRadius}
+          onSetDisruptionRadius={setDisruptionRadius}
+          disruptionRouteId={disruptionRouteId}
+          onSetDisruptionRouteId={setDisruptionRouteId}
+          measureMode={measureMode}
+          onToggleMeasureMode={setMeasureMode}
+          measureDistanceKm={measureDistanceKm}
+          imperial={imperial}
+          pickingIsochroneOrigin={pickingIsochroneOrigin}
+          onStartPickIsochroneOrigin={() => setPickingIsochroneOrigin(true)}
+          onExportMapPng={exportMapPng}
+          onExportMapPdf={exportMapPdf}
+          onExportSchematic={exportSchematicSvg}
+          onCopyShareLink={copyShareLink}
+          shareLinkCopied={shareLinkCopied}
+          isoMode={isoMode}
+          onSetIsoMode={setIsoMode}
+          onSimUpdate={(hour, activeIds) => setSimState(hour !== null ? { hour, activeIds } : null)}
+        />
+      )}
+
+    </div>
+
+    {focusedNeighbourhood && (
+      <div className="absolute bottom-6 left-6 pointer-events-auto z-20">
+        <NeighbourhoodPanel
+          name={focusedNeighbourhood.name}
+          lat={focusedNeighbourhood.lat}
+          lng={focusedNeighbourhood.lng}
+          geometry={focusedNeighbourhood.geometry}
+          wardProperties={focusedNeighbourhood.properties}
+          popRawData={popRawData}
+          trafficFeatures={trafficGeoJSON?.features ?? []}
+          onClose={() => setFocusedNeighbourhood(null)}
+        />
+      </div>
+    )}
+
+    {showGameMode && <GameMode routes={routes} onClose={() => setShowGameMode(false)} />}
+    {showChangelog && <ChangelogModal onClose={() => setShowChangelog(false)} />}
+    {showFeedback && <FeedbackModal onClose={() => setShowFeedback(false)} />}
+
+    {/* Reset confirmation */}
+    {showResetConfirm && (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+        <div className="mx-6 w-full max-w-sm rounded-2xl border border-[#D7D7D7] bg-white p-7 shadow-2xl">
+          <div className="mb-1 flex items-center gap-2.5">
+            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100">
+              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4 text-red-600" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M2 4h12M5 4V2h6v2M6 7v5M10 7v5M3 4l1 9a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1l1-9" />
+              </svg>
+            </div>
+            <p className="text-sm font-semibold text-stone-800">Reset project?</p>
+          </div>
+          <p className="mb-1 pl-10.5 text-sm text-stone-500">
+            This removes all custom lines and restores the default network. <span className="font-medium text-stone-700">This cannot be undone.</span>
+          </p>
+          <p className="mb-5 pl-10.5 text-sm text-amber-600">
+            We recommend exporting your work first.
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              onClick={() => setShowResetConfirm(false)}
+              className="rounded-xl border border-[#D7D7D7] px-4 py-2 text-sm font-medium text-stone-600 hover:text-stone-800 transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={() => { handleExport(); setShowResetConfirm(false); }}
+              className="rounded-xl border border-[#D7D7D7] px-4 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 transition-colors"
+            >
+              Export first
+            </button>
+            <button
+              onClick={() => {
+                // Clean up GO layers if currently shown
+                if (showGoTrain) {
+                  const map = mapRef.current;
+                  if (map) GO_TRAIN_ROUTES.forEach((r) => {
+                    [`route-shadow-${r.id}`, `route-outline-${r.id}`, `route-line-${r.id}`, `route-shimmer-${r.id}`, `stops-ring-${r.id}`, `stops-selected-${r.id}`, `stops-dot-${r.id}`, `underground-line-${r.id}`, `portals-dot-${r.id}`].forEach((id) => { if (map.getLayer(id)) map.removeLayer(id); });
+                    [`route-${r.id}`, `stops-${r.id}`, `underground-${r.id}`, `portals-${r.id}`].forEach((id) => { if (map.getSource(id)) map.removeSource(id); });
+                  });
+                  setShowGoTrain(false);
+                }
+                setRoutes([
+                  ...ROUTES.filter((r) => r.type !== "bus"),
+                ]);
+                setShowResetConfirm(false);
+              }}
+              className="rounded-xl bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 transition-colors"
+            >
+              Reset
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {/* Add-station notification — below top-center toolbar */}
+    {addStationToLine && (
+      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
+        <div className="pointer-events-auto flex flex-col overflow-hidden rounded-xl border border-indigo-200 bg-indigo-50 shadow-sm">
+          <div className="flex items-center gap-3 px-4 py-2.5 text-sm text-indigo-700">
+            <span>{snapProgress?.routeId === addStationToLine ? "Placing…" : "Click map to add station"}</span>
+            <span className="h-4 w-px bg-indigo-200" />
+            <button
+              onClick={() => setAddStationToLine(null)}
+              className="font-semibold hover:text-indigo-900 transition-colors"
+            >
+              Done
+            </button>
+          </div>
+          {snapProgress?.routeId === addStationToLine && (
+            <div className="h-0.5 bg-indigo-100">
+              <div
+                className="h-full bg-indigo-400 transition-[width] duration-500 ease-out"
+                style={{ width: `${snapProgress.pct}%` }}
+              />
+            </div>
+          )}
+        </div>
+      </div>
+    )}
+
+    {/* Add-portal notification — below top-center toolbar */}
+    {addPortalToLine && (
+      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
+        <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-stone-300 bg-stone-800 px-4 py-2.5 text-sm text-white shadow-sm">
+          <span>Click route to place portal marker</span>
+          <span className="h-4 w-px bg-stone-600" />
+          <button
+            onClick={() => setAddPortalToLine(null)}
+            className="font-semibold hover:text-stone-300 transition-colors"
+          >
+            Done
+          </button>
+        </div>
+      </div>
+    )}
+
+    {/* Top-center toolbar */}
+    <div className="pointer-events-none absolute top-5 left-0 right-0 flex justify-center gap-2">
+      {/* Heatmap toggle */}
+      <button
+        onClick={() => setShowHeatmap((v) => !v)}
+        className={`pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-[#D7D7D7] bg-white px-6 text-base font-normal shadow-sm transition-all ${showHeatmap ? "text-stone-700" : "text-stone-400"
+          }`}
+      >
+        {popLoading ? (
+          <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-stone-300 border-t-stone-500" />
+        ) : (
+          <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: showHeatmap ? "#ef4444" : "#d1d5db" }} />
+        )}
+        Population Density
+      </button>
+
+      {/* Map Style Picker */}
+      <div className="relative pointer-events-auto">
+        <button
+          onClick={() => setShowStylePicker((v) => !v)}
+          className="flex h-13 items-center gap-2.5 rounded-xl border border-[#D7D7D7] bg-white px-4 text-sm font-medium text-stone-600 shadow-sm transition-all hover:bg-stone-50"
+        >
+          <svg viewBox="0 0 20 20" fill="none" className="h-4 w-4 shrink-0" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+            <rect x="2" y="2" width="7" height="7" rx="1.5" /><rect x="11" y="2" width="7" height="7" rx="1.5" /><rect x="2" y="11" width="7" height="7" rx="1.5" /><rect x="11" y="11" width="7" height="7" rx="1.5" />
+          </svg>
+          {{
+            streets: "Streets",
+            dark: "Dark",
+            satellite: "Satellite",
+            "satellite-streets": "Satellite + Streets",
+          }[mapStyleMode]}
+          <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-stone-400 transition-transform ${showStylePicker ? "rotate-180" : ""}`}><path d="M2 3l3 4 3-4H2z" /></svg>
+        </button>
+        {showStylePicker && (
+          <div className="absolute top-full left-0 z-50 mt-1.5 w-52 overflow-hidden rounded-xl border border-stone-200 bg-white shadow-lg">
+            {(
+              [
+                { id: "streets", label: "Streets", desc: "Full colored street map", icon: "🗺️" },
+                { id: "dark", label: "Dark", desc: "Dark transit planner view", icon: "🌙" },
+                { id: "satellite", label: "Satellite", desc: "Aerial satellite imagery", icon: "🛰️" },
+                { id: "satellite-streets", label: "Satellite + Streets", desc: "Aerial + road labels", icon: "🌍" },
+              ] as const
+            ).map(({ id, label, desc, icon }) => (
+              <button
+                key={id}
+                onClick={() => { setMapStyleMode(id); setShowStylePicker(false); }}
+                className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-stone-50 ${mapStyleMode === id ? "bg-stone-50 font-semibold text-stone-900" : "text-stone-700"}`}
+              >
+                <span className="text-lg">{icon}</span>
+                <div>
+                  <p className="text-sm leading-tight">{label}</p>
+                  <p className="text-[10px] text-stone-400 mt-0.5">{desc}</p>
+                </div>
+                {mapStyleMode === id && <span className="ml-auto text-indigo-500">✓</span>}
+              </button>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Draw toolbar — wrapped in relative so the badge can anchor to it */}
+      <div className="relative">
+        <div className="pointer-events-auto flex h-13 items-center gap-1 rounded-xl border border-[#D7D7D7] bg-white px-2 shadow-sm">
+          {/* Normal (default/view — no active tool) */}
+          <div className="group relative">
+            <button
+              onClick={() => handleSetDrawMode("normal")}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${drawMode === "normal" ? "bg-stone-100 text-stone-900" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
+                }`}
+            >
+              {/* Arrow cursor */}
+              <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5">
+                <path d="M4 1.5 L4 17 L8 13 L11 19 L13 18 L10 12 L16 12 Z" />
+              </svg>
+            </button>
+            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+              Explore mode
+              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+            </div>
+          </div>
+
+          <div className="mx-1 h-6 w-px bg-stone-200" />
+
+          {/* Select neighbourhoods */}
+          <div className="group relative">
+            <button
+              onClick={() => handleSetDrawMode("select")}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${drawMode === "select" ? "bg-indigo-50 text-indigo-600" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
+                }`}
+            >
+              {/* Cursor + dashed selection box — indicates click-to-select-region */}
+              <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5">
+                <path d="M2.5 1.5 L2.5 12.5 L5.5 9.5 L7.5 14 L9 13.3 L7 8.8 L11 8.8 Z" />
+                <rect x="11.5" y="11" width="7" height="7" rx="1" fill="none" stroke="currentColor" strokeWidth="1.3" strokeDasharray="2 1.2" />
+              </svg>
+            </button>
+            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+              Select neighbourhoods
+              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+            </div>
+          </div>
+
+          {/* Polygon boundary (temporarily hidden) */}
+          {/*
+          <div className="mx-1 h-6 w-px bg-stone-200" />
+
+          
+           <div className="group relative">
+            <button
+              onClick={() => handleSetDrawMode("boundary")}
+              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${
+                drawMode === "boundary" ? "bg-indigo-50 text-indigo-600" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
+              }`}
+            >
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" className="h-4 w-4">
+                <polygon points="10,2 17,6.5 14.5,16 5.5,16 3,6.5" strokeWidth="1.6" strokeLinejoin="round" strokeDasharray="2.5 1.5" />
+                <circle cx="10" cy="2" r="1.4" fill="currentColor" stroke="none" />
+                <circle cx="17" cy="6.5" r="1.4" fill="currentColor" stroke="none" />
+                <circle cx="14.5" cy="16" r="1.4" fill="currentColor" stroke="none" />
+                <circle cx="5.5" cy="16" r="1.4" fill="currentColor" stroke="none" />
+                <circle cx="3" cy="6.5" r="1.4" fill="currentColor" stroke="none" />
+              </svg>
+            </button>
+            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+              Draw boundary
+              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+            </div>
+          </div> */}
+
+          {/* Undo / Redo */}
+          <div className="mx-1 h-6 w-px bg-stone-200" />
+          <div className="group relative">
+            <button
+              onClick={handleUndo}
+              disabled={!canUndo}
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-stone-50 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
+            >
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+                <path d="M3 9a6 6 0 1 1 1.5 4" />
+                <polyline points="3 4 3 9 8 9" />
+              </svg>
+            </button>
+            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+              Undo <span className="opacity-60">⌘Z</span>
+              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+            </div>
+          </div>
+          <div className="group relative">
+            <button
+              onClick={handleRedo}
+              disabled={!canRedo}
+              className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-stone-50 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
+            >
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+                <path d="M17 9a6 6 0 1 0-1.5 4" />
+                <polyline points="17 4 17 9 12 9" />
+              </svg>
+            </button>
+            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+              Redo <span className="opacity-60">⌘⇧Z</span>
+              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+            </div>
+          </div>
+
+          {/* Clear button — visible when there's a drawn boundary or selected neighbourhoods */}
+          {hasSelection && (
+            <>
+              <div className="mx-1 h-6 w-px bg-stone-200" />
+              <div className="group relative">
+                <button
+                  onClick={handleClearAll}
+                  className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-red-50 hover:text-red-500"
+                >
+                  <svg viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4">
+                    <path fillRule="evenodd" d="M8.75 1A2.75 2.75 0 0 0 6 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 1 0 .23 1.482l.149-.022.841 10.518A2.75 2.75 0 0 0 7.596 19h4.807a2.75 2.75 0 0 0 2.742-2.53l.841-10.52.149.023a.75.75 0 0 0 .23-1.482A41.03 41.03 0 0 0 14 4.193v-.443A2.75 2.75 0 0 0 11.25 1h-2.5ZM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4ZM8.58 7.72a.75.75 0 0 0-1.5.06l.3 7.5a.75.75 0 1 0 1.5-.06l-.3-7.5Zm4.34.06a.75.75 0 1 0-1.5-.06l-.3 7.5a.75.75 0 1 0 1.5.06l.3-7.5Z" clipRule="evenodd" />
+                  </svg>
+                </button>
+                <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+                  Clear selection
+                  <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+                </div>
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Drawing hint — shown while actively drawing a polygon */}
+        {drawMode === "boundary" && (
+          <div className="pointer-events-auto absolute top-0 left-full ml-2 flex h-13 items-center gap-3 whitespace-nowrap rounded-xl border border-stone-200 bg-white px-4 text-sm text-stone-500 shadow-sm">
+            <span>Double-click to finish</span>
+            <span className="h-4 w-px bg-stone-200" />
+            <button
+              onClick={() => handleSetDrawMode("normal")}
+              className="font-medium text-stone-700 hover:text-red-500 transition-colors"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+
+      </div>
+    </div>
+
+    {simState && (
+      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
+        <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-violet-200 bg-violet-50 px-4 py-2 text-sm text-violet-700 shadow-sm animate-pulse">
+          <span className="h-2 w-2 rounded-full bg-violet-500" />
+          <span className="font-semibold">{`${simState.hour === 0 ? "12" : simState.hour > 12 ? simState.hour - 12 : simState.hour}:00 ${simState.hour < 12 ? "AM" : "PM"}`}</span>
+          <span className="text-violet-400 text-xs">{simState.activeIds.length} routes active</span>
+        </div>
+      </div>
+    )}
+
+    {(selectedNeighbourhoods.size > 0 || selectedStations.size > 0) && !addStationToLine && (
+      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
+        <div className="pointer-events-auto flex items-center rounded-xl border border-indigo-200 bg-indigo-50 dark:border-indigo-500 dark:bg-indigo-950 px-4 py-2.5 text-sm text-indigo-700 dark:text-indigo-200 shadow-sm">
+          {selectedNeighbourhoods.size} neighbourhood{selectedNeighbourhoods.size !== 1 ? "s" : ""}, {selectedStations.size} station{selectedStations.size !== 1 ? "s" : ""} selected
+        </div>
+      </div>
+    )}
+
+    {/* Side panel — only one shown at a time to prevent overlap */}
+    <div
+      className={`pointer-events-none absolute right-6 bottom-6 flex items-stretch transition-all duration-300 ease-in-out ${selectedRoute || showGeneratedPanel ? "translate-x-0" : "translate-x-[calc(100%+2.25rem)]"
+        }`}
+      style={{ top: "80px" }}
+    >
+      {selectedRoute ? (
+        <RoutePanel
+          route={selectedRoute}
+          selectedStop={selectedStop}
+          stationPopulations={stationPopulations}
+          onDeleteStop={(name) => handleDeleteStop(name, selectedRoute.id)}
+          onDeleteLine={() => handleDeleteCustomLine(selectedRoute.id)}
+          onSnapToRoads={routes.some((r) => r.id === selectedRoute.id)
+            ? () => handleSnapToRoads(selectedRoute)
+            : undefined}
+          onAddPortal={routes.some((r) => r.id === selectedRoute.id)
+            ? () => { setAddPortalToLine(selectedRoute.id); addPortalToLineRef.current = selectedRoute.id; }
+            : undefined}
+          onClose={() => { setSelectedRoute(null); setSelectedStop(null); }}
+          allRoutes={routes}
+        />
+      ) : showGeneratedPanel ? (
+        <GeneratedRoutePanel
+          route={generatedRoute!}
+          disabledStops={disabledStops}
+          selectedStop={selectedGeneratedStop}
+          onToggleStop={handleToggleStop}
+          onSelectStop={setSelectedGeneratedStop}
+          onRename={(name: string) => setGeneratedRoute((r) => r ? { ...r, name } : r)}
+          onDelete={() => setGeneratedRoute(null)}
+          onClose={() => setGeneratedRoute(null)}
+        />
+      ) : null}
+    </div>
+
+    {/* Custom map controls — bottom right */}
+    <div
+      className="pointer-events-none absolute bottom-6 flex flex-col gap-1 transition-[right] duration-300 ease-in-out"
+      style={{ right: selectedRoute || showGeneratedPanel ? "354px" : "24px" }}
+    >
+      {/* Bird's eye toggle */}
+      <button
+        onClick={() => {
+          const map = mapRef.current;
+          if (!map) return;
+          const next = !isBirdsEye;
+          setIsBirdsEye(next);
+          map.easeTo({ pitch: next ? 0 : 40, bearing: next ? 0 : -10, duration: 600 });
+        }}
+        title="Bird's eye view"
+        className={`pointer-events-auto flex h-[38px] w-[38px] items-center justify-center rounded-xl shadow transition-all ${isBirdsEye ? "bg-stone-800 text-white" : "bg-white text-stone-600 hover:bg-stone-50"
+          }`}
+      >
+        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+          <circle cx="12" cy="12" r="3" />
+        </svg>
+      </button>
+      {/* Zoom controls */}
+      <div className="pointer-events-auto flex flex-col overflow-hidden rounded-xl shadow">
+        <button
+          onClick={() => mapRef.current?.zoomIn()}
+          title="Zoom in"
+          className="flex h-[38px] w-[38px] items-center justify-center bg-white text-stone-600 text-lg font-light hover:bg-stone-50 border-b border-stone-200"
+        >+</button>
+        <button
+          onClick={() => mapRef.current?.zoomOut()}
+          title="Zoom out"
+          className="flex h-[38px] w-[38px] items-center justify-center bg-white text-stone-600 text-lg font-light hover:bg-stone-50"
+        >−</button>
+      </div>
+    </div>
+
+    {/* Generate Route / View Council — bottom centre */}
+    {(hasSelection || councilHasRun) && (
+      <div className="pointer-events-none absolute bottom-16 left-0 right-0 flex flex-col items-center gap-2">
+        {hasSelection && !councilOpen && (
+          <p className="text-[11px] text-stone-500 bg-white/80 rounded-full px-3 py-0.5 shadow-sm">Experimental feature</p>
+        )}
+        <div className="flex gap-3">
+          {hasSelection && !councilOpen && (
+            <button
+              onClick={() => void handleGenerateRoute()}
+              disabled={isGenerating}
+              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl bg-stone-900 px-8 text-base font-medium text-white shadow-lg transition-all hover:bg-stone-800"
+            >
+              <span className="text-xl">✦</span>
+              {isGenerating ? "Generating..." : "Generate Route"}
+            </button>
+          )}
+          {hasSelection && !councilOpen && (
+            <button
+              onClick={handleStartCouncil}
+              disabled={councilStreaming}
+              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-stone-300 bg-white px-6 text-base font-medium text-stone-700 shadow-lg transition-all hover:bg-stone-50 disabled:opacity-70"
+            >
+              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M8 1.5l1.8 3.7 4.1.6-3 2.9.7 4.1L8 10.9 4.4 12.8l.7-4.1-3-2.9 4.1-.6L8 1.5z" />
+              </svg>
+              {councilStreaming ? "Researching..." : "Deep Research"}
+            </button>
+          )}
+          {councilHasRun && !councilOpen && (
+            <button
+              onClick={handleViewCouncil}
+              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-stone-300 bg-white px-6 text-base font-medium text-stone-700 shadow-lg transition-all hover:bg-stone-50"
+            >
+              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="8" cy="8" r="6.5" /><path d="M8 4.5V8l2.5 2" />
+              </svg>
+              View Council
+            </button>
+          )}
+        </div>
+      </div>
+    )}
+
+
+    {/* Station popup */}
+    {stationPopup && (
+      <StationPopup
+        popup={stationPopup}
+        allRoutes={routes}
+        stationPopulations={stationPopulations}
+        isDeletable={true}
+        connectedRoutes={
+          routes.filter((r) =>
+            r.id !== stationPopup.routeId &&
+            r.stops.some((s) => s.name === stationPopup.name)
+          )
+        }
+        onRemoveTransfer={(targetRouteId) => {
+          handleDeleteStop(stationPopup.name, targetRouteId);
+        }}
+        onClose={() => setStationPopup(null)}
+        onDelete={() => { handleDeleteStop(stationPopup.name, stationPopup.routeId); setStationPopup(null); }}
+        onAddTransfer={(targetRouteId) => {
+          const { name, coords } = stationPopup;
+          // Add this station to the target route's stops (terminus-aware)
+          snapshotHistory();
+          setRoutes((prev) => prev.map((r) => {
+            if (r.id !== targetRouteId) return r;
+            // Skip if already present
+            if (r.stops.some((s) => s.name === name)) return r;
+            const newStop = { name, coords };
+            if (r.stops.length === 0) return { ...r, stops: [newStop] };
+            const first = r.stops[0]!;
+            const last = r.stops[r.stops.length - 1]!;
+            const dFirst = haversineKm(coords, first.coords);
+            const dLast = haversineKm(coords, last.coords);
+            const roadSnapped = r.type === "bus";
+            const newStops = dFirst < dLast ? [newStop, ...r.stops] : [...r.stops, newStop];
+            return { ...r, stops: newStops, shape: roadSnapped ? r.shape : undefined };
+          }));
+          setStationPopup(null);
+        }}
+      />
+    )}
+
+
+    {/* Chat panel — bottom right, above zoom controls */}
+    <ChatPanel
+      open={councilOpen}
+      onClose={() => setCouncilOpen(false)}
+      startNew={councilStartNew}
+      neighbourhoodNames={
+        [...selectedNeighbourhoods].map(
+          (code) => neighbourhoodsGeoJSONRef.current?.features.find(
+            (f) => f.properties?.AREA_SHORT_CODE === code
+          )?.properties?.AREA_NAME ?? code
+        )
+      }
+      stationNames={[...selectedStations].map((s) => s.split("::")[0]!)}
+      existingLineStops={routes.flatMap((r) =>
+        r.stops.map((s) => ({ name: s.name, coords: s.coords, route: r.name }))
+      )}
+      routePanelOpen={generatedRoute !== null}
+      onRoutePreview={(routes) => {
+        if (!routes) {
+          setCouncilPreview(null);
+          return;
+        }
+        const anchor = getCurrentPlanningAnchor();
+        const normalized = routes
+          .map((r) => {
+            const base = normalizeParsedRoute(r, anchor);
+            const covered = enforceSelectionCoverage(base.stops);
+            const pruned = pruneOffTargetStops(covered);
+            const coveredAgain = enforceSelectionCoverage(pruned);
+            const ordered = optimizeStopSequence(coveredAgain);
+            return { ...base, stops: ordered };
+          })
+          .filter((r) => r.stops.length >= 2);
+        setCouncilPreview(normalized.length > 0 ? normalized : null);
+      }}
+      onStreamingChange={setCouncilStreaming}
+      onToolCall={(evt) => onToolCallRef.current(evt)}
+      onAddRoute={(parsed: ParsedRoute) => {
+        const anchor = getCurrentPlanningAnchor();
+        const normalized = normalizeParsedRoute(parsed, anchor);
+        const covered = { ...normalized, stops: enforceSelectionCoverage(normalized.stops) };
+        if (covered.stops.length < 2) return;
+        const id = `custom-${customLineCounterRef.current++}`;
+        const pruned = pruneOffTargetStops(covered.stops);
+        const optimized = optimizeStopsForCostAndDemand(pruned);
+        const coveredAgain = enforceSelectionCoverage(optimized);
+        const stops = optimizeStopSequence(coveredAgain);
+        let totalKm = 0;
+        for (let i = 1; i < stops.length; i++) {
+          totalKm += haversineKm(stops[i - 1]!.coords, stops[i]!.coords);
+        }
+        const costModel = estimateCostModel(covered.type, totalKm, stops.length);
+        const costStr = formatInrCrores(costModel.totalCrores);
+        const buildYears = covered.type === "subway" ? Math.ceil(totalKm * 1.2 + 3) : covered.type === "lrt" ? Math.ceil(totalKm * 0.6 + 2) : Math.ceil(totalKm * 0.1 + 1);
+        const prRaw = parsed.prScore ?? 20;
+        const prNorm = Math.round((prRaw / 40) * 10);
+        const approvalChance = Math.max(15, Math.min(92, 85 - prRaw * 1.5));
+        const minutesSaved = Math.round(totalKm * (covered.type === "subway" ? 3.5 : 2));
+        const estimatedDailyRidership = Math.max(12_000, stops.length * (covered.type === "subway" ? 9_000 : covered.type === "lrt" ? 6_000 : 3_000));
+        const annualSavingsRupees = Math.round(Math.max(5, minutesSaved) * estimatedDailyRidership * 365 * 1.5);
+        const dollarsSaved = formatInrAnnual(annualSavingsRupees);
+        const newCustomLine: Route = {
+          id,
+          name: covered.name,
+          shortName: covered.name.slice(0, 2).toUpperCase(),
+          color: covered.color,
+          textColor: "#ffffff",
+          type: covered.type,
+          description: `${costStr} · ${buildYears}yr build · Approval ${Math.round(approvalChance)}% · PR ${prNorm}/10`,
+          frequency: `−${minutesSaved}min commute`,
+          stops,
+        };
+        setRoutes((prev) => [...prev, newCustomLine]);
+        // Also set generatedRoute for the stats panel
+        setGeneratedRoute({
+          id,
+          name: covered.name,
+          shortName: covered.name.slice(0, 2).toUpperCase(),
+          textColor: "#ffffff",
+          description: `${costStr} · ${buildYears}yr build`,
+          frequency: `−${minutesSaved}min commute`,
+          color: covered.color,
+          type: covered.type,
+          stops,
+          stats: {
+            cost: costStr,
+            timeline: `${buildYears} yrs`,
+            costedTimeline: `${Math.ceil(buildYears * 1.3)} yrs w/ contingency`,
+            minutesSaved,
+            dollarsSaved,
+            percentageChance: Math.round(approvalChance),
+            prNightmareScore: prNorm,
+          },
+        });
+        setCouncilHasRun(true);
+      }}
+    />
+
+    {/* Import / Export — top right */}
+    <div className="pointer-events-none absolute top-5 right-6 z-10 flex items-start gap-2">
+
+      {/* ── Wide screens: two full-width buttons ── */}
+      <button
+        onClick={handleImport}
+        className="pointer-events-auto hidden lg:flex h-13 items-center gap-2 rounded-xl border border-[#D7D7D7] bg-white px-4 text-base font-normal text-stone-500 shadow-sm hover:text-stone-800 transition-colors"
+      >
+        <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+          <path d="M8 2v8M5 7l3 3 3-3" /><rect x="2" y="11" width="12" height="3" rx="1" fill="none" />
+        </svg>
+        Import
+      </button>
+      <div className="pointer-events-auto hidden lg:flex flex-col gap-1.5">
+        <button
+          onClick={handleExport}
+          disabled={exportProgress !== null}
+          className="flex h-13 items-center gap-2 rounded-xl border border-[#D7D7D7] bg-white px-4 text-base font-normal text-stone-500 shadow-sm hover:text-stone-800 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+        >
+          <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M8 10V2M5 5l3-3 3 3" /><rect x="2" y="11" width="12" height="3" rx="1" fill="none" />
+          </svg>
+          Export
+          {hasUnsaved && (
+            <span className="ml-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" title="Unsaved changes" />
+          )}
+        </button>
+        {exportProgress !== null && (
+          <div className="h-1 w-full overflow-hidden rounded-full bg-stone-200">
+            <div
+              className="h-full rounded-full bg-stone-700 transition-all duration-150"
+              style={{ width: `${exportProgress}%` }}
+            />
+          </div>
+        )}
+      </div>
+
+      {/* ── Narrow screens: single icon button → dropdown ── */}
+      <div ref={ieDropdownRef} className="pointer-events-auto relative lg:hidden">
+        <button
+          onClick={() => setShowIEDropdown((v) => !v)}
+          className="flex h-13 w-13 items-center justify-center rounded-xl border border-[#D7D7D7] bg-white text-stone-500 shadow-sm hover:text-stone-800 transition-colors"
+          aria-label="Import / Export"
+        >
+          {/* Upload/download stacked arrows */}
+          <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+            <path d="M5 6l3-3 3 3M11 10l-3 3-3-3" />
+          </svg>
+          {hasUnsaved && (
+            <span className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-amber-400" />
+          )}
+        </button>
+
+        {showIEDropdown && (
+          <div className="absolute right-0 top-full mt-1.5 w-44 overflow-hidden rounded-xl border border-[#D7D7D7] bg-white shadow-lg">
+            <button
+              onClick={() => { setShowIEDropdown(false); handleImport(); }}
+              className="flex w-full items-center gap-3 px-4 py-3 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-800 transition-colors"
+            >
+              <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M8 2v8M5 7l3 3 3-3" /><rect x="2" y="11" width="12" height="3" rx="1" fill="none" />
+              </svg>
+              Import
+            </button>
+            <div className="mx-3 h-px bg-stone-100" />
+            <button
+              onClick={() => { setShowIEDropdown(false); handleExport(); }}
+              disabled={exportProgress !== null}
+              className="flex w-full items-center gap-3 px-4 py-3 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-800 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+            >
+              <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                <path d="M8 10V2M5 5l3-3 3 3" /><rect x="2" y="11" width="12" height="3" rx="1" fill="none" />
+              </svg>
+              Export
+              {hasUnsaved && (
+                <span className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+              )}
+            </button>
+            {exportProgress !== null && (
+              <div className="mx-3 mb-2 h-1 overflow-hidden rounded-full bg-stone-200">
+                <div
+                  className="h-full rounded-full bg-stone-700 transition-all duration-150"
+                  style={{ width: `${exportProgress}%` }}
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* ── Settings menu ── */}
+      <div ref={settingsMenuRef} className="pointer-events-auto relative">
+        <button
+          onClick={() => setShowSettingsMenu((v) => !v)}
+          className={`flex h-13 w-13 items-center justify-center rounded-xl border bg-white shadow-sm transition-colors ${showSettingsMenu ? "border-stone-400 text-stone-800" : "border-[#D7D7D7] text-stone-500 hover:text-stone-800"}`}
+          aria-label="Settings"
+        >
+          <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+            <circle cx="12" cy="12" r="3" />
+            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
+          </svg>
+        </button>
+
+        {showSettingsMenu && (
+          <div className="max-h-[calc(75vh-5rem)] overflow-y-auto absolute right-0 top-full mt-1.5 w-60 rounded-xl border border-[#D7D7D7] bg-white shadow-lg z-30">
+            {/* Account section 
+              <div className="px-4 py-3 border-b border-stone-100">
+                {authLoading ? (
+                  <div className="h-8 w-full animate-pulse rounded-lg bg-stone-100" />
+                ) : authUser ? (
+                  <div className="flex items-center gap-2.5">
+                    {authUser.picture ? (
+                      <Image src={authUser.picture} alt={authUser.name ?? "User"} width={28} height={28} className="h-7 w-7 rounded-full object-cover shrink-0" />
+                    ) : (
+                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-semibold text-indigo-600">
+                        {(authUser.name ?? authUser.email ?? "U")[0]?.toUpperCase()}
+                      </div>
+                    )}
+                    <div className="min-w-0 flex-1">
+                      <p className="truncate text-sm font-medium text-stone-800">{authUser.name ?? authUser.email}</p>
+                      <a href="/auth/logout" className="text-xs text-stone-400 hover:text-stone-600 transition-colors">Sign out</a>
+                    </div>
+                  </div>
+                ) : <></>: (
+                  <a
+                    href="/auth/login"
+                    className="flex w-full items-center gap-2 rounded-lg bg-stone-800 px-3 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
+                  >
+                    <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                      <circle cx="8" cy="5" r="3" /><path d="M2 13.5c0-2.5 2.7-4.5 6-4.5s6 2 6 4.5" />
+                    </svg>
+                    Sign in
+                  </a>
+                )*/}
+
+            {/* Map layers */}
+            <div className="border-b border-stone-100 py-3">
+              <p className="px-4 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-widest text-stone-300">Map layers</p>
+              {([
+                ["Coverage zones", showCoverageZones, () => setShowCoverageZones((v) => !v), "sky"] as const,
+                ["Service heatmap", showServiceHeatmap, () => setShowServiceHeatmap((v) => !v), "orange"] as const,
+                ["Live vehicles", showLiveVehicles, () => setShowLiveVehicles((v) => !v), "emerald"] as const,
+                ["Catchment circles", showCatchment, () => setShowCatchment((v) => !v), "emerald"] as const,
+                ["Disruption zones", showDisruption, () => setShowDisruption((v) => !v), "rose"] as const,
+                ["Measure distance", measureMode, () => setMeasureMode((v) => !v), "amber"] as const,
+              ] as [string, boolean, () => void, string][]).map(([label, on, toggle]) => (
+                <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
+                  <span>{label}</span>
+                  <span className={`relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${highContrast ? (on ? "bg-yellow-400" : "bg-black ring-2 ring-white") : (on ? "bg-stone-700" : "bg-stone-200")}`}>
+                    <span className={`absolute top-0.5 h-3 w-3 rounded-full shadow transition-transform ${highContrast ? (on ? "bg-black translate-x-3.5" : "bg-white translate-x-0.5") : (on ? "bg-white translate-x-3.5" : "bg-white translate-x-0.5")}`} />
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            {/* App settings */}
+            <div className="border-b border-stone-100 py-1">
+              <p className="px-4 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-widest text-stone-300">App</p>
+              {([
+                ["Dark mode", darkMode, () => setDarkMode((v) => !v)],
+                ["High contrast", highContrast, () => setHighContrast((v) => !v)],
+                ["Imperial units", imperial, () => setImperial((v) => !v)],
+                ["Tools panel", advancedMode, () => { const next = !advancedMode; setAdvancedMode(next); setExperimentalFeatures(next); }],
+                ...(experimentalFeatures ? [["GO Transit", showGoTrain, () => setShowGoTrain((v) => !v)] as [string, boolean, () => void]] : []),
+              ] as [string, boolean, () => void][]).map(([label, on, toggle]) => (
+                <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
+                  <span>{label}</span>
+                  <span className={`relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${highContrast ? (on ? "bg-yellow-400" : "bg-black ring-2 ring-white") : (on ? "bg-stone-700" : "bg-stone-200")}`}>
+                    <span className={`absolute top-0.5 h-3 w-3 rounded-full shadow transition-transform ${highContrast ? (on ? "bg-black translate-x-3.5" : "bg-white translate-x-0.5") : (on ? "bg-white translate-x-3.5" : "bg-white translate-x-0.5")}`} />
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            {/* Danger zone */}
+            <div className="border-b border-stone-100 py-1">
+              <button
+                onClick={() => { setShowResetConfirm(true); setShowSettingsMenu(false); }}
+                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-red-500 hover:bg-red-50 transition-colors"
+              >
+                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M2 4h12M5 4V2h6v2M6 7v5M10 7v5M3 4l1 9a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1l1-9" />
+                </svg>
+                Reset project
+              </button>
+            </div>
+
+            {/* Feedback / Bug report */}
+            <div className="py-1">
+              <button
+                onClick={() => { setShowChangelog(true); setShowSettingsMenu(false); }}
+                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+              >
+                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 6v4M8 5v.5" />
+                </svg>
+                What's new
+              </button>
+              <a
+                href="/docs"
+                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+                onClick={() => setShowSettingsMenu(false)}
+              >
+                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M2 2h12v12H2zM2 6h12M6 6v8" />
+                </svg>
+                Docs
+              </a>
+              <a
+                href="mailto:richardli0@outlook.com"
+                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+                onClick={() => setShowSettingsMenu(false)}
+              >
+                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <rect x="1" y="3" width="14" height="10" rx="1.5" /><path d="M1 4l7 5 7-5" />
+                </svg>
+                Contact us
+              </a>
+              <button
+                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+                onClick={() => { setShowFeedback(true); setShowSettingsMenu(false); }}
+              >
+                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M14 8c0 3.314-2.686 6-6 6a6.003 6.003 0 0 1-5.197-3L2 12l1.197-2.803A6 6 0 1 1 14 8z" />
+                </svg>
+                Give feedback
+              </button>
+              <a
+                href="https://github.com/RahulAvarolli74"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+                onClick={() => setShowSettingsMenu(false)}
+              >
+                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+                  <circle cx="8" cy="8" r="6" /><path d="M8 5v3M8 10.5v.5" strokeWidth="1.8" />
+                </svg>
+                Report a bug
+              </a>
+            </div>
+          </div>
+        )}
+      </div>
+
+    </div>
+
+
+    {/* Import confirmation modal */}
+    {pendingImportFile && (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+        <div className="mx-6 w-full max-w-md rounded-2xl border border-[#D7D7D7] bg-white p-8 shadow-2xl">
+          <div className="mb-4 flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-100">
+              <svg viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5 text-amber-600">
+                <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 5a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 5zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
+              </svg>
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-stone-800">Import {pendingImportFile.name}</p>
+              <p className="mt-1 text-sm leading-relaxed text-stone-500">
+                <span className="font-medium text-stone-700">Replace</span> removes all current lines first.{" "}
+                <span className="font-medium text-stone-700">Merge</span> adds incoming routes alongside existing ones, overwriting any with the same ID.
+              </p>
+            </div>
+          </div>
+          <div className="flex justify-end gap-2">
+            <button
+              onClick={() => setPendingImportFile(null)}
+              className="rounded-xl border border-[#D7D7D7] px-5 py-2 text-sm font-medium text-stone-600 hover:text-stone-800 transition-colors"
+            >
+              Cancel
+            </button>
+            <button
+              onClick={() => confirmImport(pendingImportFile, true)}
+              className="rounded-xl border border-[#D7D7D7] px-5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 transition-colors"
+            >
+              Merge & import
+            </button>
+            <button
+              onClick={() => confirmImport(pendingImportFile, false)}
+              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
+            >
+              Replace & import
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {/* Import error modal */}
+    {importError && (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+        <div className="mx-6 w-full max-w-md rounded-2xl border border-[#D7D7D7] bg-white p-8 shadow-2xl">
+          <div className="mb-4 flex items-start gap-3">
+            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-100">
+              <svg viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5 text-red-600">
+                <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm-.75-10.5a.75.75 0 011.5 0v4a.75.75 0 01-1.5 0v-4zm.75 7a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
+              </svg>
+            </div>
+            <div>
+              <p className="text-sm font-semibold text-stone-800">Import failed</p>
+              <p className="mt-1 text-sm leading-relaxed text-stone-500">{importError}</p>
+            </div>
+          </div>
+          <div className="flex justify-end">
+            <button
+              onClick={() => setImportError(null)}
+              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {/* GTFS Validation modal */}
+    {/* GTFS validation — success toast (near export button) */}
+    {validationResult?.result.valid && (
+      <div className="pointer-events-auto absolute top-20 right-6 z-50 w-72 rounded-xl border border-[#D7D7D7] bg-white p-4 shadow-lg">
+        <div className="flex items-start gap-3">
+          <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-green-100">
+            <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 text-green-600" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+              <polyline points="2.5,8.5 6,12 13.5,4" />
+            </svg>
+          </div>
+          <div className="flex-1 min-w-0">
+            <p className="text-sm font-semibold text-stone-800">
+              {validationResult.context === "export" ? "Exported" : "Imported"} successfully
+            </p>
+            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-stone-500">
+              <span>{validationResult.result.stats.routes} routes</span>
+              <span>{validationResult.result.stats.trips} trips</span>
+              <span>{validationResult.result.stats.stops} stops</span>
+              {validationResult.result.stats.shapes > 0 && (
+                <span>{validationResult.result.stats.shapes} shape pts</span>
+              )}
+            </div>
+          </div>
+          <button
+            onClick={() => setValidationResult(null)}
+            className="ml-1 shrink-0 text-stone-400 hover:text-stone-700 transition-colors"
+            aria-label="Dismiss"
+          >
+            <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+              <line x1="4" y1="4" x2="12" y2="12" /><line x1="12" y1="4" x2="4" y2="12" />
+            </svg>
+          </button>
+        </div>
+      </div>
+    )}
+
+    {/* GTFS validation — error/warning full modal */}
+    {validationResult && !validationResult.result.valid && (
+      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+        <div className="mx-6 w-full max-w-lg rounded-2xl border border-[#D7D7D7] bg-white p-8 shadow-2xl">
+          <div className="mb-5 flex items-start gap-3">
+            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100">
+              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4 text-red-600" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+                <circle cx="8" cy="8" r="6" />
+                <line x1="8" y1="5" x2="8" y2="8.5" />
+                <circle cx="8" cy="11" r="0.5" fill="currentColor" />
+              </svg>
+            </div>
+            <div className="flex-1 min-w-0">
+              <p className="text-base font-semibold text-stone-800">
+                GTFS Validation — {validationResult.context === "export" ? "Export" : "Import"}
+                {validationResult.context === "import" && " blocked"}
+              </p>
+              {/* Stats row */}
+              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-sm text-stone-500">
+                <span>{validationResult.result.stats.routes} routes</span>
+                <span>{validationResult.result.stats.trips} trips</span>
+                <span>{validationResult.result.stats.stops} stops</span>
+                <span>{validationResult.result.stats.stopTimes.toLocaleString()} stop-times</span>
+                {validationResult.result.stats.shapes > 0 && (
+                  <span>{validationResult.result.stats.shapes} shape pts</span>
+                )}
+              </div>
+              {/* Issue counts */}
+              <div className="mt-2 flex gap-3 text-sm">
+                {(() => {
+                  const errors = validationResult.result.issues.filter((i) => i.severity === "error").length;
+                  const warnings = validationResult.result.issues.filter((i) => i.severity === "warning").length;
+                  return (
+                    <>
+                      {errors > 0 && <span className="font-medium text-red-600">{errors} error{errors !== 1 ? "s" : ""}</span>}
+                      {warnings > 0 && <span className="font-medium text-amber-600">{warnings} warning{warnings !== 1 ? "s" : ""}</span>}
+                    </>
+                  );
+                })()}
+              </div>
+            </div>
+          </div>
+
+          {/* Issue list */}
+          {validationResult.result.issues.length > 0 && (
+            <ul className="mb-5 max-h-56 overflow-y-auto space-y-1.5 rounded-xl bg-stone-50 p-3">
+              {validationResult.result.issues.map((issue, i) => (
+                <li key={i} className="flex items-start gap-2 text-sm">
+                  <span className={`mt-px shrink-0 font-mono font-semibold ${issue.severity === "error" ? "text-red-500" : "text-amber-500"}`}>
+                    {issue.code}
+                  </span>
+                  <span className="text-stone-600 leading-relaxed">{issue.message}</span>
+                </li>
+              ))}
+            </ul>
+          )}
+
+          <div className="flex justify-end">
+            <button
+              onClick={() => setValidationResult(null)}
+              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
+            >
+              {validationResult.context === "import" ? "Cancel import" : "Dismiss"}
+            </button>
+          </div>
+        </div>
+      </div>
+    )}
+
+    {/* New line modal */}
+    {showNewLineModal && (
+      <NewLineModal
+        onClose={() => setShowNewLineModal(false)}
+        onConfirm={(name, color, type, shortName) => {
+          const id = `custom-${customLineCounterRef.current++}`;
+          const newRoute: Route = {
+            id,
+            name,
+            shortName,
+            color,
+            textColor: "#ffffff",
+            type,
+            description: "Custom line",
+            frequency: "—",
+            stops: [],
+          };
+          setRoutes((prev) => [...prev, newRoute]);
+          handleSetDrawMode("normal");
+          setAddStationToLine(id);
+          setShowNewLineModal(false);
+        }}
+      />
+    )}
+  </div>
+);
+}
