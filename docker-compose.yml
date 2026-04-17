@@ -1,0 +1,136 @@
+# name: ${COMPOSE_PROJECT_NAME:-genghis-routing}
+
+# services:
+#   web-backend:
+#     image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-genghis-routing}/web-backend:${IMAGE_TAG:-latest}
+#     container_name: ${CONTAINER_NAME_PREFIX:-genghis-routing}-web-backend
+#     restart: unless-stopped
+#     env_file:
+#       - .env
+#     environment:
+#       - DATABASE_URL=${DATABASE_URL}
+#     ports:
+#       - "8000:8000"
+#     networks:
+#       - proxy_net
+#     profiles:
+#       - web-backend
+
+#   web:
+#     image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-genghis-routing}/web:${IMAGE_TAG:-latest}
+#     container_name: ${CONTAINER_NAME_PREFIX:-genghis-routing}-web
+#     restart: unless-stopped
+#     env_file:
+#       - .env
+#     environment:
+#       - WEB_BACKEND_URL=${WEB_BACKEND_URL:-http://web-backend:8000}
+#     ports:
+#       - "3000:3000"
+#     depends_on:
+#       - web-backend
+#     networks:
+#       - proxy_net
+#     profiles:
+#       - web
+#       - web-backend
+
+
+# networks:
+#   proxy_net:
+#     external: true
+
+
+
+# name: ${COMPOSE_PROJECT_NAME:-genghis-routing}
+
+# services:
+#   web-backend:
+#     image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-genghis-routing}/web-backend:${IMAGE_TAG:-latest}
+#     container_name: ${CONTAINER_NAME_PREFIX:-genghis-routing}-web-backend
+#     restart: unless-stopped
+#     env_file:
+#       - .env
+#     environment:
+#       - DATABASE_URL=${DATABASE_URL}
+#     ports:
+#       - "8000:8000"
+#     networks:
+#       - proxy_net
+#     profiles:
+#       - web-backend
+
+#   web:
+#     image: ${REGISTRY:-ghcr.io}/${IMAGE_PREFIX:-genghis-routing}/web:${IMAGE_TAG:-latest}
+#     container_name: ${CONTAINER_NAME_PREFIX:-genghis-routing}-web
+#     restart: unless-stopped
+#     env_file:
+#       - .env
+#     environment:
+#       - WEB_BACKEND_URL=${WEB_BACKEND_URL:-http://web-backend:8000}
+#     ports:
+#       - "3000:3000"
+#     depends_on:
+#       - web-backend
+#     networks:
+#       - proxy_net
+#     profiles:
+#       - web
+#       - web-backend
+
+
+# networks:
+#   proxy_net:
+#     external: true
+
+name: ${COMPOSE_PROJECT_NAME:-genghis-routing}
+
+services:
+  web-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile.web-backend
+    container_name: ${CONTAINER_NAME_PREFIX:-genghis-routing}-web-backend
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      # Map your standard DATABASE_URL to the specific names the Python server wants
+      - DATABASE_URL_PYTHON=${DATABASE_URL}
+      - DATABASE_URL_PYTHON_RIDERSHIP=${DATABASE_URL}
+      
+    ports:
+      - "8000:8080"
+    networks:
+      - proxy_net
+    profiles:
+      - web-backend
+
+  web:
+    build:
+      context: .
+      dockerfile: Dockerfile.web
+      args:
+        - SUPABASE_URL=${SUPABASE_URL}
+        - SUPABASE_KEY=${SUPABASE_KEY}
+        - NEXT_PUBLIC_MAPBOX_TOKEN=${NEXT_PUBLIC_MAPBOX_TOKEN}
+        - AUTH_SECRET=${AUTH_SECRET}
+        - NEXTAUTH_URL=${NEXTAUTH_URL:-http://localhost:3000}
+    container_name: ${CONTAINER_NAME_PREFIX:-genghis-routing}-web
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - WEB_BACKEND_URL=${WEB_BACKEND_URL:-http://web-backend:8080}
+    depends_on:
+      - web-backend
+    ports:
+      - "3005:3000"
+    networks:
+      - proxy_net
+    profiles:
+      - web
+      - web-backend
+
+networks:
+  proxy_net:
+    external: true

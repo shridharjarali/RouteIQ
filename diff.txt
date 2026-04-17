@@ -1,0 +1,2500 @@
+diff --git a/web/src/app/_components/TransitMap.tsx b/web/src/app/_components/TransitMap.tsx
+index 4ac66c6..db92f47 100644
+--- a/web/src/app/_components/TransitMap.tsx
++++ b/web/src/app/_components/TransitMap.tsx
+@@ -23,6 +23,7 @@ import { ExperimentalPanel } from "./map/ExperimentalPanel";
+ import { GameMode } from "./map/GameMode";
+ import { ChangelogModal } from "./map/ChangelogModal";
+ import { FeedbackModal } from "./map/FeedbackModal";
++import { FinancialDashboard } from "./map/FinancialDashboard";
+ import { ChatPanel, type ParsedRoute, type ToolCallEvent } from "./ChatPanel";
+ 
+ type DrawMode = "normal" | "select" | "boundary";
+@@ -807,6 +808,7 @@ export function TransitMap() {
+   const containerRef = useRef<HTMLDivElement>(null);
+   const mapRef = useRef<mapboxgl.Map | null>(null);
+   const drawRef = useRef<MapboxDraw | null>(null);
++  const [isLinesExpanded, setIsLinesExpanded] = useState<boolean>(true);
+   const [selectedRoute, setSelectedRoute] = useState<Route | null>(null);
+   const [selectedStop, setSelectedStop] = useState<string | null>(null);
+   const [hoveredId, setHoveredId] = useState<string | null>(null);
+@@ -2451,11 +2453,11 @@ useEffect(() => {
+   return () => { cancelled = true; };
+ }, []);
+ 
+-// ── fetch traffic data from Supabase via API
++// ── fetch traffic data directly from GeoJSON
+ useEffect(() => {
+   let cancelled = false;
+   setTrafficLoading(true);
+-  fetch("/api/traffic")
++  fetch("/traffic.geojson")
+     .then(async (res) => {
+       const payload = await res.json();
+       if (!res.ok) {
+@@ -3249,7 +3251,7 @@ useEffect(() => {
+   const firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id;
+   if (!map.getSource("traffic")) {
+     map.addSource("traffic", { type: "geojson", data: trafficGeoJSON });
+-    map.addLayer({ id: "traffic-lines", type: "line", source: "traffic", layout: { "line-join": "round", "line-cap": "round", visibility: showTraffic ? "visible" : "none" }, paint: { "line-width": ["interpolate", ["linear"], ["zoom"], 10, 1.5, 14, 4], "line-color": ["case", ["!=", ["get", "avg_traffic"], null], ["match", ["get", "traffic_color"], "green", "#22c55e", "yellow", "#f59e0b", "red", "#ef4444", "#22c55e"], "#22c55e"], "line-opacity": 0.5 } }, firstLabelLayer);
++    map.addLayer({ id: "traffic-lines", type: "line", source: "traffic", layout: { "line-join": "round", "line-cap": "round", visibility: showTraffic ? "visible" : "none" }, paint: { "line-width": ["case", ["all", [">=", ["get", "population"], 80000], ["==", ["get", "existing_routes_nearby"], 0], [">=", ["get", "congestion_score"], 1.0]], 8, ["interpolate", ["linear"], ["zoom"], 10, 1.5, 14, 4]], "line-color": ["case", ["all", [">=", ["get", "population"], 80000], ["==", ["get", "existing_routes_nearby"], 0], [">=", ["get", "congestion_score"], 1.0]], "#ef4444", [">=", ["get", "congestion_score"], 1.0], "#f59e0b", "#22c55e"], "line-opacity": ["case", ["all", [">=", ["get", "population"], 80000], ["==", ["get", "existing_routes_nearby"], 0], [">=", ["get", "congestion_score"], 1.0]], 1.0, 0.6] } }, firstLabelLayer);
+     return;
+   }
+   (map.getSource("traffic") as mapboxgl.GeoJSONSource).setData(trafficGeoJSON);
+@@ -4208,1332 +4210,1249 @@ return (
+   <div className="relative h-full w-full">
+     <div ref={containerRef} className="h-full w-full" />
+ 
+-    {/* Lines legend + neighbourhood panel — top left */}
+-    <div className="absolute top-6 left-6 flex flex-col pointer-events-auto" style={{ maxHeight: "calc(100vh - 48px)" }}>
+-      <div className="rounded-xl border border-[#D7D7D7] bg-white dark:bg-stone-900 dark:border-stone-700 shadow-sm w-64 flex flex-col overflow-hidden shrink-0" style={experimentalFeatures ? { height: linesHeight } : { maxHeight: "calc(100vh - 96px)" }}>
+-        {/* sticky header */}
+-        <div className="px-4 pt-4 pb-2 shrink-0">
+-          <div className="flex items-center justify-between">
+-            <p className="text-lg font-bold text-stone-800 dark:text-stone-100">Lines</p>
+-            {selectedStop && selectedRoute && (
+-              <span className="flex items-center gap-1.5 rounded-full bg-stone-100 dark:bg-stone-800 px-2 py-0.5 text-[10px] font-semibold text-stone-600 dark:text-stone-300 animate-pulse">
+-                <span className="h-1.5 w-1.5 rounded-full" style={{ background: selectedRoute.color }} />
+-                selected
+-              </span>
+-            )}
+-          </div>
+-          {selectedStop && selectedRoute && (
+-            <p className="mt-1 text-xs font-medium truncate" style={{ color: selectedRoute.color }}>
+-              📍 {selectedStop}
+-            </p>
+-          )}
+-        </div>
+-        {/* scrollable content */}
+-        <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
+-          {/* ── Lines sections: grouped by type, custom lines merged in */}
+-          {(
+-            [
+-              { key: "subway", label: "Subway / LRT", types: ["subway", "lrt"] as Route["type"][] },
+-              { key: "bus", label: "Bus", types: ["bus"] as Route["type"][] },
+-            ]
+-          ).map(({ key, label, types }) => {
+-            const isBusSection = types.includes("bus");
+-            const baseRoutes = isBusSection
+-              ? activeBusRoutes.filter((r) => types.includes(r.type)).map((r) => routes.find((er) => er.id === r.id) ?? r)
+-              : (useImportedMetro ? [] : BUS_ROUTES.filter((r) => types.includes(r.type)).map((r) => routes.find((er) => er.id === r.id) ?? r));
+-            const sectionRoutes = [
+-              ...baseRoutes,
+-              ...routes.filter((r) => types.includes(r.type) && !baseRoutes.some((br) => br.id === r.id)),
+-            ];
+-            if (sectionRoutes.length === 0) return null;
+-            const allHidden = sectionRoutes.every((r) => hiddenRoutes.has(r.id));
+-            const collapsed = collapsedSections[key] ?? false;
+-            return (
+-              <div key={key} className="mb-2">
+-                <div className="flex items-center gap-1 mb-1">
+-                  <button
+-                    onClick={() => setCollapsedSections((prev) => ({ ...prev, [key]: !collapsed }))}
+-                    className="flex items-center gap-1 flex-1 text-left"
+-                  >
+-                    <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-stone-400 transition-transform shrink-0 ${collapsed ? "-rotate-90" : ""}`}>
+-                      <path d="M2 3l3 4 3-4H2z" />
+-                    </svg>
+-                    <span className="text-xs font-semibold text-stone-500 uppercase tracking-wide">{label}</span>
+-                  </button>
+-                  <button
+-                    title={allHidden ? "Show all" : "Hide all"}
+-                    onClick={() => setHiddenRoutes((prev) => {
+-                      const next = new Set(prev);
+-                      if (allHidden) sectionRoutes.forEach((r) => next.delete(r.id));
+-                      else sectionRoutes.forEach((r) => next.add(r.id));
+-                      return next;
+-                    })}
+-                    className="p-0.5 text-stone-400 hover:text-stone-700 transition-colors"
+-                  >
+-                    {allHidden ? (
+-                      <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+-                        <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+-                      </svg>
+-                    ) : (
+-                      <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+-                        <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+-                      </svg>
+-                    )}
+-                  </button>
+-                </div>
+-                {!collapsed && (
+-                  <ul className="space-y-0.5 pl-4">
+-                    {sectionRoutes.map((r) => {
+-                      const isActive = addStationToLine === r.id;
+-                      const isHidden = hiddenRoutes.has(r.id);
+-                      const inRoutesState = routes.some((route) => route.id === r.id);
+-                      const promoteIfNeeded = () => {
+-                        if (!inRoutesState) {
+-                          const busRoute = activeBusRoutes.find((br) => br.id === r.id);
+-                          if (busRoute) setRoutes((prev) => [...prev, { ...busRoute }]);
+-                        }
+-                      };
+-                      return (
+-                        <li
+-                          key={r.id}
+-                          className="group"
+-                          ref={(el) => {
+-                            if (selectedRoute?.id === r.id && el) {
+-                              el.scrollIntoView({ block: "nearest", behavior: "smooth" });
+-                            }
+-                          }}
+-                        >
+-                          {/* Highlight row when this route is selected via map click */}
+-                          <div
+-                            className={`flex items-center gap-2 rounded-lg px-1 py-0.5 transition-all ${selectedRoute?.id === r.id
+-                                ? "bg-stone-50 dark:bg-stone-800 ring-1"
+-                                : ""
+-                              }`}
+-                            style={selectedRoute?.id === r.id ? { borderLeft: `3px solid ${r.color}`, paddingLeft: "6px" } : {}}
+-                          >
+-                            <button
+-                              title={isActive ? "Deselect line" : "Select to add stations"}
+-                              onClick={() => {
+-                                if (!isActive) {
+-                                  handleSetDrawMode("normal");
+-                                  snapshotHistory();
+-                                  // Auto-show the route if it's hidden
+-                                  if (isHidden) setHiddenRoutes((prev) => { const next = new Set(prev); next.delete(r.id); return next; });
+-                                  promoteIfNeeded();
+-                                }
+-                                setAddStationToLine(isActive ? null : r.id);
+-                              }}
+-                              className={`flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1 transition-all ${isActive ? "ring-2 ring-offset-1" : isHidden ? "opacity-30" : "opacity-60 hover:opacity-100"}`}
+-                              style={{ background: r.color, ...(isActive ? { outline: `2px solid ${r.color}`, outlineOffset: "2px" } : {}) }}
+-                            >
+-                              <span className="text-[11px] font-bold leading-none whitespace-nowrap" style={{ color: r.textColor ?? "#ffffff" }}>{r.shortName}</span>
+-                            </button>
+-                            <button
+-                              className={`flex-1 truncate text-left text-sm transition-colors ${isActive ? "font-semibold text-stone-900" : isHidden ? "text-stone-300" : "text-stone-600 hover:text-stone-900"}`}
+-                              onClick={() => setSelectedRoute(r)}
+-                            >{r.name}</button>
+-                            <div className={`flex items-center overflow-hidden transition-[max-width] duration-150 ${isActive ? "max-w-16" : "max-w-0 group-hover:max-w-16"}`}>
+-                              <button
+-                                title={isActive ? "Stop editing" : "Edit line"}
+-                                onClick={() => {
+-                                  if (!isActive) {
+-                                    handleSetDrawMode("normal");
+-                                    snapshotHistory();
+-                                    if (isHidden) setHiddenRoutes((prev) => { const next = new Set(prev); next.delete(r.id); return next; });
+-                                    promoteIfNeeded();
+-                                  }
+-                                  setAddStationToLine(isActive ? null : r.id);
+-                                }}
+-                                className={`p-0.5 transition-opacity ${isActive ? "opacity-100 text-stone-700" : "opacity-0 group-hover:opacity-100 text-stone-300 hover:text-stone-600"}`}
+-                              >
+-                                <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d="M8.5 1.5l2 2L4 10H2v-2L8.5 1.5z" /></svg>
+-                              </button>
+-                              <button
+-                                title={isHidden ? "Show" : "Hide"}
+-                                onClick={() => setHiddenRoutes((prev) => { const next = new Set(prev); isHidden ? next.delete(r.id) : next.add(r.id); return next; })}
+-                                className="opacity-0 group-hover:opacity-100 p-0.5 text-stone-300 hover:text-stone-600 transition-opacity"
+-                              >
+-                                {isHidden ? (
+-                                  <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><path d="M1 1l10 10M5 5.2A2 2 0 0 0 6.8 7M3.2 3.3C2.2 4 1.4 4.9 1 6c1 2 3 3.5 5 3.5a6 6 0 0 0 2.4-.5M4.5 1.7A6 6 0 0 1 6 1.5c2 0 4 1.5 5 3.5-.4.8-.9 1.4-1.5 2" /></svg>
+-                                ) : (
+-                                  <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><path d="M1 6c1-2 3-3.5 5-3.5S10 4 11 6c-1 2-3 3.5-5 3.5S2 8 1 6z" /><circle cx="6" cy="6" r="1.8" /></svg>
+-                                )}
+-                              </button>
+-                            </div>
+-                          </div>
+-                          {/* Selected stop indicator under the route row */}
+-                          {selectedRoute?.id === r.id && selectedStop && (
+-                            <div className="ml-7 mt-0.5 mb-1 flex items-center gap-1.5">
+-                              <span className="h-1.5 w-1.5 rounded-full animate-pulse shrink-0" style={{ background: r.color }} />
+-                              <span className="text-[11px] truncate font-medium" style={{ color: r.color }}>
+-                                {selectedStop}
+-                              </span>
+-                            </div>
+-                          )}
+-                        </li>
+-                      );
+-                    })}
+-                  </ul>
+-                )}
+-              </div>
+-            );
+-          })}
+-
+-          {generatedRoute && (
+-            <div className="mt-1 border-t border-stone-100 pt-2">
+-              <li
+-                className="flex cursor-pointer items-center gap-2 text-sm text-stone-600 hover:text-stone-900 list-none"
+-                onClick={() => setSelectedRoute(null)}
+-              >
+-                <span className="h-2 w-4 shrink-0 rounded-full" style={{ background: generatedRoute.color }} />
+-                <span className="truncate">{generatedRoute.name}</span>
+-              </li>
+-            </div>
+-          )}
+-        </div>
+-        {/* sticky footer — always visible */}
+-        <div className="shrink-0 px-4 pb-4 pt-2 border-t border-stone-100 space-y-1.5">
+-          <label className="flex items-center justify-between rounded-lg border border-stone-200 px-2 py-1.5 text-xs text-stone-600">
+-            <span className="font-medium">Bus Data</span>
+-            <select
+-              value={busDataMode}
+-              onChange={(e) => setBusDataMode(e.target.value as "archive" | "builtin")}
+-              className="rounded border border-stone-200 bg-white px-1.5 py-0.5 text-xs text-stone-700"
+-            >
+-              <option value="archive" disabled={archiveBusRoutes.length === 0}>Archive</option>
+-              <option value="builtin">Built-in</option>
+-            </select>
+-          </label>
+-          <button
+-            onClick={() => setShowNewLineModal(true)}
+-            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-stone-900 py-2 text-sm font-semibold text-white hover:bg-stone-700 transition-colors"
+-          >
+-            <span className="text-base leading-none">+</span>
+-            New Line
+-          </button>
+-          {advancedMode && (
+-            <button
+-              onClick={() => setShowGameMode(true)}
+-              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-100 transition-colors"
+-            >
+-              🎮 Game Mode
+-            </button>
+-          )}
+-        </div>
+-      </div>
+-
+-      {experimentalFeatures && (
+-        <div
+-          className="h-2.5 flex items-center justify-center group shrink-0 cursor-row-resize"
+-          onMouseDown={(e) => {
+-            e.preventDefault();
+-            const startY = e.clientY;
+-            const startH = linesHeightRef.current;
+-            const containerH = window.innerHeight - 60;
+-            const onMove = (ev: MouseEvent) => {
+-              const next = Math.max(80, Math.min(containerH - 80, startH + ev.clientY - startY));
+-              linesHeightRef.current = next;
+-              setLinesHeight(next);
+-            };
+-            const onUp = () => {
+-              document.removeEventListener("mousemove", onMove);
+-              document.removeEventListener("mouseup", onUp);
+-            };
+-            document.addEventListener("mousemove", onMove);
+-            document.addEventListener("mouseup", onUp);
+-          }}
++    
++    {/* Settings menu - Top Left Corner */}
++    <div className="pointer-events-none absolute top-6 left-6 z-50">
++      <div ref={settingsMenuRef} className="pointer-events-auto group relative flex items-center justify-start">
++        <button
++          onClick={() => setShowSettingsMenu((v) => !v)}
++          className={`flex h-[3.5rem] w-[3.5rem] items-center justify-center rounded-[1.75rem] glass-panel shadow-lg transition-all ${showSettingsMenu ? "text-stone-900 bg-white" : "text-stone-600 hover:text-stone-900 hover:bg-stone-50/50"}`}
++          aria-label="Settings"
+         >
+-          <div className="h-1 w-8 rounded-full bg-stone-200 group-hover:bg-stone-400 transition-colors" />
+-        </div>
+-      )}
+-
+-      {experimentalFeatures && (
+-        <ExperimentalPanel
+-          routes={routes}
+-          hiddenRoutes={hiddenRoutes}
+-          selectedRoute={selectedRoute}
+-          stationPopulations={stationPopulations}
+-          showCoverageZones={showCoverageZones}
+-          onToggleCoverageZones={setShowCoverageZones}
+-          showServiceHeatmap={showServiceHeatmap}
+-          onToggleServiceHeatmap={setShowServiceHeatmap}
+-          onZoomToCity={(lat, lng, zoom) => mapRef.current?.flyTo({ center: [lng, lat], zoom: zoom ?? 11, duration: 1200 })}
+-          style={{ maxHeight: `calc(100vh - 48px - ${linesHeight}px - 10px)` }}
+-          isochroneOrigin={isochroneOrigin}
+-          onSetIsochroneOrigin={setIsochroneOrigin}
+-          isochroneMinutes={isochroneMinutes}
+-          onSetIsochroneMinutes={setIsochroneMinutes}
+-          showCatchment={showCatchment}
+-          onToggleCatchment={setShowCatchment}
+-          catchmentRadius={catchmentRadius}
+-          onSetCatchmentRadius={setCatchmentRadius}
+-          showDisruption={showDisruption}
+-          onToggleDisruption={setShowDisruption}
+-          disruptionRadius={disruptionRadius}
+-          onSetDisruptionRadius={setDisruptionRadius}
+-          disruptionRouteId={disruptionRouteId}
+-          onSetDisruptionRouteId={setDisruptionRouteId}
+-          measureMode={measureMode}
+-          onToggleMeasureMode={setMeasureMode}
+-          measureDistanceKm={measureDistanceKm}
+-          imperial={imperial}
+-          pickingIsochroneOrigin={pickingIsochroneOrigin}
+-          onStartPickIsochroneOrigin={() => setPickingIsochroneOrigin(true)}
+-          onExportMapPng={exportMapPng}
+-          onExportMapPdf={exportMapPdf}
+-          onExportSchematic={exportSchematicSvg}
+-          onCopyShareLink={copyShareLink}
+-          shareLinkCopied={shareLinkCopied}
+-          isoMode={isoMode}
+-          onSetIsoMode={setIsoMode}
+-          onSimUpdate={(hour, activeIds) => setSimState(hour !== null ? { hour, activeIds } : null)}
+-        />
+-      )}
+-
+-    </div>
+-
+-    {focusedNeighbourhood && (
+-      <div className="absolute bottom-6 left-6 pointer-events-auto z-20">
+-        <NeighbourhoodPanel
+-          name={focusedNeighbourhood.name}
+-          lat={focusedNeighbourhood.lat}
+-          lng={focusedNeighbourhood.lng}
+-          geometry={focusedNeighbourhood.geometry}
+-          wardProperties={focusedNeighbourhood.properties}
+-          popRawData={popRawData}
+-          trafficFeatures={trafficGeoJSON?.features ?? []}
+-          onClose={() => setFocusedNeighbourhood(null)}
+-        />
+-      </div>
+-    )}
+-
+-    {showGameMode && <GameMode routes={routes} onClose={() => setShowGameMode(false)} />}
+-    {showChangelog && <ChangelogModal onClose={() => setShowChangelog(false)} />}
+-    {showFeedback && <FeedbackModal onClose={() => setShowFeedback(false)} />}
+-
+-    {/* Reset confirmation */}
+-    {showResetConfirm && (
+-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+-        <div className="mx-6 w-full max-w-sm rounded-2xl border border-[#D7D7D7] bg-white p-7 shadow-2xl">
+-          <div className="mb-1 flex items-center gap-2.5">
+-            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100">
+-              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4 text-red-600" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                <path d="M2 4h12M5 4V2h6v2M6 7v5M10 7v5M3 4l1 9a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1l1-9" />
+-              </svg>
+-            </div>
+-            <p className="text-sm font-semibold text-stone-800">Reset project?</p>
+-          </div>
+-          <p className="mb-1 pl-10.5 text-sm text-stone-500">
+-            This removes all custom lines and restores the default network. <span className="font-medium text-stone-700">This cannot be undone.</span>
+-          </p>
+-          <p className="mb-5 pl-10.5 text-sm text-amber-600">
+-            We recommend exporting your work first.
+-          </p>
+-          <div className="flex justify-end gap-2">
+-            <button
+-              onClick={() => setShowResetConfirm(false)}
+-              className="rounded-xl border border-[#D7D7D7] px-4 py-2 text-sm font-medium text-stone-600 hover:text-stone-800 transition-colors"
+-            >
+-              Cancel
+-            </button>
+-            <button
+-              onClick={() => { handleExport(); setShowResetConfirm(false); }}
+-              className="rounded-xl border border-[#D7D7D7] px-4 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 transition-colors"
+-            >
+-              Export first
+-            </button>
+-            <button
+-              onClick={() => {
+-                // Clean up GO layers if currently shown
+-                if (showGoTrain) {
+-                  const map = mapRef.current;
+-                  if (map) GO_TRAIN_ROUTES.forEach((r) => {
+-                    [`route-shadow-${r.id}`, `route-outline-${r.id}`, `route-line-${r.id}`, `route-shimmer-${r.id}`, `stops-ring-${r.id}`, `stops-selected-${r.id}`, `stops-dot-${r.id}`, `underground-line-${r.id}`, `portals-dot-${r.id}`].forEach((id) => { if (map.getLayer(id)) map.removeLayer(id); });
+-                    [`route-${r.id}`, `stops-${r.id}`, `underground-${r.id}`, `portals-${r.id}`].forEach((id) => { if (map.getSource(id)) map.removeSource(id); });
+-                  });
+-                  setShowGoTrain(false);
+-                }
+-                setRoutes([
+-                  ...ROUTES.filter((r) => r.type !== "bus"),
+-                ]);
+-                setShowResetConfirm(false);
+-              }}
+-              className="rounded-xl bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 transition-colors"
+-            >
+-              Reset
+-            </button>
+-          </div>
+-        </div>
+-      </div>
+-    )}
++          <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
++            <circle cx="12" cy="12" r="3" />
++            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
++          </svg>
++        </button>
++        {showSettingsMenu && (
++          <div className="max-h-[calc(75vh-5rem)] overflow-y-auto absolute left-0 top-[calc(100%+0.5rem)] mt-0 w-72 rounded-[24px] glass-panel z-50">
++            {/* Account section 
++              <div className="px-4 py-3 border-b border-stone-100">
++                {authLoading ? (
++                  <div className="h-8 w-full animate-pulse rounded-lg bg-stone-100" />
++                ) : authUser ? (
++                  <div className="flex items-center gap-2.5">
++                    {authUser.picture ? (
++                      <Image src={authUser.picture} alt={authUser.name ?? "User"} width={28} height={28} className="h-7 w-7 rounded-full object-cover shrink-0" />
++                    ) : (
++                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-semibold text-indigo-600">
++                        {(authUser.name ?? authUser.email ?? "U")[0]?.toUpperCase()}
++                      </div>
++                    )}
++                    <div className="min-w-0 flex-1">
++                      <p className="truncate text-sm font-medium text-stone-800">{authUser.name ?? authUser.email}</p>
++                      <a href="/auth/logout" className="text-xs text-stone-400 hover:text-stone-600 transition-colors">Sign out</a>
++                    </div>
++                  </div>
++                ) : <></>: (
++                  <a
++                    href="/auth/login"
++                    className="flex w-full items-center gap-2 rounded-lg bg-stone-800 px-3 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
++                  >
++                    <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
++                      <circle cx="8" cy="5" r="3" /><path d="M2 13.5c0-2.5 2.7-4.5 6-4.5s6 2 6 4.5" />
++                    </svg>
++                    Sign in
++                  </a>
++                )*/}
+ 
+-    {/* Add-station notification — below top-center toolbar */}
+-    {addStationToLine && (
+-      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
+-        <div className="pointer-events-auto flex flex-col overflow-hidden rounded-xl border border-indigo-200 bg-indigo-50 shadow-sm">
+-          <div className="flex items-center gap-3 px-4 py-2.5 text-sm text-indigo-700">
+-            <span>{snapProgress?.routeId === addStationToLine ? "Placing…" : "Click map to add station"}</span>
+-            <span className="h-4 w-px bg-indigo-200" />
+-            <button
+-              onClick={() => setAddStationToLine(null)}
+-              className="font-semibold hover:text-indigo-900 transition-colors"
+-            >
+-              Done
+-            </button>
+-          </div>
+-          {snapProgress?.routeId === addStationToLine && (
+-            <div className="h-0.5 bg-indigo-100">
+-              <div
+-                className="h-full bg-indigo-400 transition-[width] duration-500 ease-out"
+-                style={{ width: `${snapProgress.pct}%` }}
+-              />
++            {/* Map layers */}
++            <div className="border-b border-stone-100 py-3">
++              <p className="px-4 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-widest text-stone-300">Map layers</p>
++              {([
++                ["Coverage zones", showCoverageZones, () => setShowCoverageZones((v) => !v), "sky"] as const,
++                ["Service heatmap", showServiceHeatmap, () => setShowServiceHeatmap((v) => !v), "orange"] as const,
++                ["Live vehicles", showLiveVehicles, () => setShowLiveVehicles((v) => !v), "emerald"] as const,
++                ["Catchment circles", showCatchment, () => setShowCatchment((v) => !v), "emerald"] as const,
++                ["Disruption zones", showDisruption, () => setShowDisruption((v) => !v), "rose"] as const,
++                ["Measure distance", measureMode, () => setMeasureMode((v) => !v), "amber"] as const,
++              ] as [string, boolean, () => void, string][]).map(([label, on, toggle]) => (
++                <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
++                  <span>{label}</span>
++                  <span className={`relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${highContrast ? (on ? "bg-yellow-400" : "bg-black ring-2 ring-white") : (on ? "bg-stone-700" : "bg-stone-200")}`}>
++                    <span className={`absolute top-0.5 h-3 w-3 rounded-full shadow transition-transform ${highContrast ? (on ? "bg-black translate-x-3.5" : "bg-white translate-x-0.5") : (on ? "bg-white translate-x-3.5" : "bg-white translate-x-0.5")}`} />
++                  </span>
++                </button>
++              ))}
+             </div>
+-          )}
+-        </div>
+-      </div>
+-    )}
+ 
+-    {/* Add-portal notification — below top-center toolbar */}
+-    {addPortalToLine && (
+-      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
+-        <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-stone-300 bg-stone-800 px-4 py-2.5 text-sm text-white shadow-sm">
+-          <span>Click route to place portal marker</span>
+-          <span className="h-4 w-px bg-stone-600" />
+-          <button
+-            onClick={() => setAddPortalToLine(null)}
+-            className="font-semibold hover:text-stone-300 transition-colors"
+-          >
+-            Done
+-          </button>
+-        </div>
+-      </div>
+-    )}
++            {/* App settings */}
++            <div className="border-b border-stone-100 py-1">
++              <p className="px-4 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-widest text-stone-300">App</p>
++              {([
++                ["Dark mode", darkMode, () => setDarkMode((v) => !v)],
++                ["High contrast", highContrast, () => setHighContrast((v) => !v)],
++                ["Imperial units", imperial, () => setImperial((v) => !v)],
++                ["Tools panel", advancedMode, () => { const next = !advancedMode; setAdvancedMode(next); setExperimentalFeatures(next); }],
++                ...(experimentalFeatures ? [["GO Transit", showGoTrain, () => setShowGoTrain((v) => !v)] as [string, boolean, () => void]] : []),
++              ] as [string, boolean, () => void][]).map(([label, on, toggle]) => (
++                <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
++                  <span>{label}</span>
++                  <span className={`relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${highContrast ? (on ? "bg-yellow-400" : "bg-black ring-2 ring-white") : (on ? "bg-stone-700" : "bg-stone-200")}`}>
++                    <span className={`absolute top-0.5 h-3 w-3 rounded-full shadow transition-transform ${highContrast ? (on ? "bg-black translate-x-3.5" : "bg-white translate-x-0.5") : (on ? "bg-white translate-x-3.5" : "bg-white translate-x-0.5")}`} />
++                  </span>
++                </button>
++              ))}
++            </div>
+ 
+-    {/* Top-center toolbar */}
+-    <div className="pointer-events-none absolute top-5 left-0 right-0 flex justify-center gap-2">
+-      {/* Heatmap toggle */}
+-      <button
+-        onClick={() => setShowHeatmap((v) => !v)}
+-        className={`pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-[#D7D7D7] bg-white px-6 text-base font-normal shadow-sm transition-all ${showHeatmap ? "text-stone-700" : "text-stone-400"
+-          }`}
+-      >
+-        {popLoading ? (
+-          <span className="h-3 w-3 shrink-0 animate-spin rounded-full border-2 border-stone-300 border-t-stone-500" />
+-        ) : (
+-          <span className="h-3 w-3 shrink-0 rounded-full" style={{ background: showHeatmap ? "#ef4444" : "#d1d5db" }} />
+-        )}
+-        Population Density
+-      </button>
++            {/* Danger zone */}
++            <div className="border-b border-stone-100 py-1">
++              <button
++                onClick={() => { setShowResetConfirm(true); setShowSettingsMenu(false); }}
++                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-red-500 hover:bg-red-50 transition-colors"
++              >
++                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
++                  <path d="M2 4h12M5 4V2h6v2M6 7v5M10 7v5M3 4l1 9a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1l1-9" />
++                </svg>
++                Reset project
++              </button>
++            </div>
+ 
+-      {/* Map Style Picker */}
+-      <div className="relative pointer-events-auto">
+-        <button
+-          onClick={() => setShowStylePicker((v) => !v)}
+-          className="flex h-13 items-center gap-2.5 rounded-xl border border-[#D7D7D7] bg-white px-4 text-sm font-medium text-stone-600 shadow-sm transition-all hover:bg-stone-50"
+-        >
+-          <svg viewBox="0 0 20 20" fill="none" className="h-4 w-4 shrink-0" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+-            <rect x="2" y="2" width="7" height="7" rx="1.5" /><rect x="11" y="2" width="7" height="7" rx="1.5" /><rect x="2" y="11" width="7" height="7" rx="1.5" /><rect x="11" y="11" width="7" height="7" rx="1.5" />
+-          </svg>
+-          {{
+-            streets: "Streets",
+-            dark: "Dark",
+-            satellite: "Satellite",
+-            "satellite-streets": "Satellite + Streets",
+-          }[mapStyleMode]}
+-          <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-stone-400 transition-transform ${showStylePicker ? "rotate-180" : ""}`}><path d="M2 3l3 4 3-4H2z" /></svg>
+-        </button>
+-        {showStylePicker && (
+-          <div className="absolute top-full left-0 z-50 mt-1.5 w-52 overflow-hidden rounded-xl border border-stone-200 bg-white shadow-lg">
+-            {(
+-              [
+-                { id: "streets", label: "Streets", desc: "Full colored street map", icon: "🗺️" },
+-                { id: "dark", label: "Dark", desc: "Dark transit planner view", icon: "🌙" },
+-                { id: "satellite", label: "Satellite", desc: "Aerial satellite imagery", icon: "🛰️" },
+-                { id: "satellite-streets", label: "Satellite + Streets", desc: "Aerial + road labels", icon: "🌍" },
+-              ] as const
+-            ).map(({ id, label, desc, icon }) => (
++            {/* Feedback / Bug report */}
++            <div className="py-1">
+               <button
+-                key={id}
+-                onClick={() => { setMapStyleMode(id); setShowStylePicker(false); }}
+-                className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-stone-50 ${mapStyleMode === id ? "bg-stone-50 font-semibold text-stone-900" : "text-stone-700"}`}
++                onClick={() => { setShowChangelog(true); setShowSettingsMenu(false); }}
++                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+               >
+-                <span className="text-lg">{icon}</span>
+-                <div>
+-                  <p className="text-sm leading-tight">{label}</p>
+-                  <p className="text-[10px] text-stone-400 mt-0.5">{desc}</p>
+-                </div>
+-                {mapStyleMode === id && <span className="ml-auto text-indigo-500">✓</span>}
++                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
++                  <path d="M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 6v4M8 5v.5" />
++                </svg>
++                What's new
+               </button>
+-            ))}
++              <a
++                href="/docs"
++                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
++                onClick={() => setShowSettingsMenu(false)}
++              >
++                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
++                  <path d="M2 2h12v12H2zM2 6h12M6 6v8" />
++                </svg>
++                Docs
++              </a>
++              <a
++                href="mailto:richardli0@outlook.com"
++                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
++                onClick={() => setShowSettingsMenu(false)}
++              >
++                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
++                  <rect x="1" y="3" width="14" height="10" rx="1.5" /><path d="M1 4l7 5 7-5" />
++                </svg>
++                Contact us
++              </a>
++              <button
++                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
++                onClick={() => { setShowFeedback(true); setShowSettingsMenu(false); }}
++              >
++                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
++                  <path d="M14 8c0 3.314-2.686 6-6 6a6.003 6.003 0 0 1-5.197-3L2 12l1.197-2.803A6 6 0 1 1 14 8z" />
++                </svg>
++                Give feedback
++              </button>
++              <a
++                href="https://github.com/RahulAvarolli74"
++                target="_blank"
++                rel="noopener noreferrer"
++                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
++                onClick={() => setShowSettingsMenu(false)}
++              >
++                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
++                  <circle cx="8" cy="8" r="6" /><path d="M8 5v3M8 10.5v.5" strokeWidth="1.8" />
++                </svg>
++                Report a bug
++              </a>
++            </div>
+           </div>
+         )}
+       </div>
+ 
+-      {/* Draw toolbar — wrapped in relative so the badge can anchor to it */}
+-      <div className="relative">
+-        <div className="pointer-events-auto flex h-13 items-center gap-1 rounded-xl border border-[#D7D7D7] bg-white px-2 shadow-sm">
+-          {/* Normal (default/view — no active tool) */}
+-          <div className="group relative">
+-            <button
+-              onClick={() => handleSetDrawMode("normal")}
+-              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${drawMode === "normal" ? "bg-stone-100 text-stone-900" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
+-                }`}
+-            >
+-              {/* Arrow cursor */}
+-              <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5">
+-                <path d="M4 1.5 L4 17 L8 13 L11 19 L13 18 L10 12 L16 12 Z" />
+-              </svg>
+-            </button>
+-            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+-              Explore mode
+-              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+-            </div>
+-          </div>
++    </div>
+ 
+-          <div className="mx-1 h-6 w-px bg-stone-200" />
+ 
+-          {/* Select neighbourhoods */}
+-          <div className="group relative">
+-            <button
+-              onClick={() => handleSetDrawMode("select")}
+-              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${drawMode === "select" ? "bg-indigo-50 text-indigo-600" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
+-                }`}
+-            >
+-              {/* Cursor + dashed selection box — indicates click-to-select-region */}
+-              <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5">
+-                <path d="M2.5 1.5 L2.5 12.5 L5.5 9.5 L7.5 14 L9 13.3 L7 8.8 L11 8.8 Z" />
+-                <rect x="11.5" y="11" width="7" height="7" rx="1" fill="none" stroke="currentColor" strokeWidth="1.3" strokeDasharray="2 1.2" />
++    {/* Import confirmation modal */}
++    {pendingImportFile && (
++      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
++        <div className="mx-6 w-full max-w-md rounded-[24px] glass-panel p-8">
++          <div className="mb-4 flex items-start gap-3">
++            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-100">
++              <svg viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5 text-amber-600">
++                <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 5a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 5zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
+               </svg>
+-            </button>
+-            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+-              Select neighbourhoods
+-              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+             </div>
+-          </div>
+-
+-          {/* Polygon boundary (temporarily hidden) */}
+-          {/*
+-          <div className="mx-1 h-6 w-px bg-stone-200" />
+-
+-          
+-           <div className="group relative">
+-            <button
+-              onClick={() => handleSetDrawMode("boundary")}
+-              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${
+-                drawMode === "boundary" ? "bg-indigo-50 text-indigo-600" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
+-              }`}
++            <div>
++              <p className="text-sm font-semibold text-stone-800">Import {pendingImportFile.name}</p>
++              <p className="mt-1 text-sm leading-relaxed text-stone-500">
++                <span className="font-medium text-stone-700">Replace</span> removes all current lines first.{" "}
++                <span className="font-medium text-stone-700">Merge</span> adds incoming routes alongside existing ones, overwriting any with the same ID.
++              </p>
++            </div>
++          </div>
++          <div className="flex justify-end gap-2">
++            <button
++              onClick={() => setPendingImportFile(null)}
++              className="rounded-xl border border-[#D7D7D7] px-5 py-2 text-sm font-medium text-stone-600 hover:text-stone-800 transition-colors"
+             >
+-              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" className="h-4 w-4">
+-                <polygon points="10,2 17,6.5 14.5,16 5.5,16 3,6.5" strokeWidth="1.6" strokeLinejoin="round" strokeDasharray="2.5 1.5" />
+-                <circle cx="10" cy="2" r="1.4" fill="currentColor" stroke="none" />
+-                <circle cx="17" cy="6.5" r="1.4" fill="currentColor" stroke="none" />
+-                <circle cx="14.5" cy="16" r="1.4" fill="currentColor" stroke="none" />
+-                <circle cx="5.5" cy="16" r="1.4" fill="currentColor" stroke="none" />
+-                <circle cx="3" cy="6.5" r="1.4" fill="currentColor" stroke="none" />
+-              </svg>
++              Cancel
+             </button>
+-            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+-              Draw boundary
+-              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+-            </div>
+-          </div> */}
+-
+-          {/* Undo / Redo */}
+-          <div className="mx-1 h-6 w-px bg-stone-200" />
+-          <div className="group relative">
+             <button
+-              onClick={handleUndo}
+-              disabled={!canUndo}
+-              className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-stone-50 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
++              onClick={() => confirmImport(pendingImportFile, true)}
++              className="rounded-xl border border-[#D7D7D7] px-5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 transition-colors"
+             >
+-              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+-                <path d="M3 9a6 6 0 1 1 1.5 4" />
+-                <polyline points="3 4 3 9 8 9" />
+-              </svg>
++              Merge & import
+             </button>
+-            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+-              Undo <span className="opacity-60">⌘Z</span>
+-              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+-            </div>
+-          </div>
+-          <div className="group relative">
+             <button
+-              onClick={handleRedo}
+-              disabled={!canRedo}
+-              className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-stone-50 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
++              onClick={() => confirmImport(pendingImportFile, false)}
++              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
+             >
+-              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
+-                <path d="M17 9a6 6 0 1 0-1.5 4" />
+-                <polyline points="17 4 17 9 12 9" />
+-              </svg>
++              Replace & import
+             </button>
+-            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+-              Redo <span className="opacity-60">⌘⇧Z</span>
+-              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+-            </div>
+           </div>
+-
+-          {/* Clear button — visible when there's a drawn boundary or selected neighbourhoods */}
+-          {hasSelection && (
+-            <>
+-              <div className="mx-1 h-6 w-px bg-stone-200" />
+-              <div className="group relative">
+-                <button
+-                  onClick={handleClearAll}
+-                  className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-red-50 hover:text-red-500"
+-                >
+-                  <svg viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4">
+-                    <path fillRule="evenodd" d="M8.75 1A2.75 2.75 0 0 0 6 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 1 0 .23 1.482l.149-.022.841 10.518A2.75 2.75 0 0 0 7.596 19h4.807a2.75 2.75 0 0 0 2.742-2.53l.841-10.52.149.023a.75.75 0 0 0 .23-1.482A41.03 41.03 0 0 0 14 4.193v-.443A2.75 2.75 0 0 0 11.25 1h-2.5ZM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4ZM8.58 7.72a.75.75 0 0 0-1.5.06l.3 7.5a.75.75 0 1 0 1.5-.06l-.3-7.5Zm4.34.06a.75.75 0 1 0-1.5-.06l-.3 7.5a.75.75 0 1 0 1.5.06l.3-7.5Z" clipRule="evenodd" />
+-                  </svg>
+-                </button>
+-                <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
+-                  Clear selection
+-                  <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+-                </div>
+-              </div>
+-            </>
+-          )}
+         </div>
++      </div>
++    )}
+ 
+-        {/* Drawing hint — shown while actively drawing a polygon */}
+-        {drawMode === "boundary" && (
+-          <div className="pointer-events-auto absolute top-0 left-full ml-2 flex h-13 items-center gap-3 whitespace-nowrap rounded-xl border border-stone-200 bg-white px-4 text-sm text-stone-500 shadow-sm">
+-            <span>Double-click to finish</span>
+-            <span className="h-4 w-px bg-stone-200" />
++    {/* Import error modal */}
++    {importError && (
++      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
++        <div className="mx-6 w-full max-w-md rounded-[24px] glass-panel p-8">
++          <div className="mb-4 flex items-start gap-3">
++            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-100">
++              <svg viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5 text-red-600">
++                <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm-.75-10.5a.75.75 0 011.5 0v4a.75.75 0 01-1.5 0v-4zm.75 7a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
++              </svg>
++            </div>
++            <div>
++              <p className="text-sm font-semibold text-stone-800">Import failed</p>
++              <p className="mt-1 text-sm leading-relaxed text-stone-500">{importError}</p>
++            </div>
++          </div>
++          <div className="flex justify-end">
+             <button
+-              onClick={() => handleSetDrawMode("normal")}
+-              className="font-medium text-stone-700 hover:text-red-500 transition-colors"
++              onClick={() => setImportError(null)}
++              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
+             >
+-              Cancel
++              Dismiss
+             </button>
+           </div>
+-        )}
+-
+-      </div>
+-    </div>
+-
+-    {simState && (
+-      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
+-        <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-violet-200 bg-violet-50 px-4 py-2 text-sm text-violet-700 shadow-sm animate-pulse">
+-          <span className="h-2 w-2 rounded-full bg-violet-500" />
+-          <span className="font-semibold">{`${simState.hour === 0 ? "12" : simState.hour > 12 ? simState.hour - 12 : simState.hour}:00 ${simState.hour < 12 ? "AM" : "PM"}`}</span>
+-          <span className="text-violet-400 text-xs">{simState.activeIds.length} routes active</span>
+         </div>
+       </div>
+     )}
+ 
+-    {(selectedNeighbourhoods.size > 0 || selectedStations.size > 0) && !addStationToLine && (
+-      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
+-        <div className="pointer-events-auto flex items-center rounded-xl border border-indigo-200 bg-indigo-50 dark:border-indigo-500 dark:bg-indigo-950 px-4 py-2.5 text-sm text-indigo-700 dark:text-indigo-200 shadow-sm">
+-          {selectedNeighbourhoods.size} neighbourhood{selectedNeighbourhoods.size !== 1 ? "s" : ""}, {selectedStations.size} station{selectedStations.size !== 1 ? "s" : ""} selected
++    {/* GTFS Validation modal */}
++    {/* GTFS validation — success toast (near export button) */}
++    {validationResult?.result.valid && (
++      <div className="pointer-events-auto absolute top-24 right-8 z-50 w-80 rounded-[20px] glass-panel p-5 shadow-2xl">
++        <div className="flex items-start gap-3">
++          <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-green-100">
++            <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 text-green-600" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
++              <polyline points="2.5,8.5 6,12 13.5,4" />
++            </svg>
++          </div>
++          <div className="flex-1 min-w-0">
++            <p className="text-sm font-semibold text-stone-800">
++              {validationResult.context === "export" ? "Exported" : "Imported"} successfully
++            </p>
++            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-stone-500">
++              <span>{validationResult.result.stats.routes} routes</span>
++              <span>{validationResult.result.stats.trips} trips</span>
++              <span>{validationResult.result.stats.stops} stops</span>
++              {validationResult.result.stats.shapes > 0 && (
++                <span>{validationResult.result.stats.shapes} shape pts</span>
++              )}
++            </div>
++          </div>
++          <button
++            onClick={() => setValidationResult(null)}
++            className="ml-1 shrink-0 text-stone-400 hover:text-stone-700 transition-colors"
++            aria-label="Dismiss"
++          >
++            <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
++              <line x1="4" y1="4" x2="12" y2="12" /><line x1="12" y1="4" x2="4" y2="12" />
++            </svg>
++          </button>
+         </div>
+       </div>
+     )}
+ 
+-    {/* Side panel — only one shown at a time to prevent overlap */}
+-    <div
+-      className={`pointer-events-none absolute right-6 bottom-6 flex items-stretch transition-all duration-300 ease-in-out ${selectedRoute || showGeneratedPanel ? "translate-x-0" : "translate-x-[calc(100%+2.25rem)]"
+-        }`}
+-      style={{ top: "80px" }}
+-    >
+-      {selectedRoute ? (
+-        <RoutePanel
+-          route={selectedRoute}
+-          selectedStop={selectedStop}
+-          stationPopulations={stationPopulations}
+-          onDeleteStop={(name) => handleDeleteStop(name, selectedRoute.id)}
+-          onDeleteLine={() => handleDeleteCustomLine(selectedRoute.id)}
+-          onSnapToRoads={routes.some((r) => r.id === selectedRoute.id)
+-            ? () => handleSnapToRoads(selectedRoute)
+-            : undefined}
+-          onAddPortal={routes.some((r) => r.id === selectedRoute.id)
+-            ? () => { setAddPortalToLine(selectedRoute.id); addPortalToLineRef.current = selectedRoute.id; }
+-            : undefined}
+-          onClose={() => { setSelectedRoute(null); setSelectedStop(null); }}
+-          allRoutes={routes}
+-        />
+-      ) : showGeneratedPanel ? (
+-        <GeneratedRoutePanel
+-          route={generatedRoute!}
+-          disabledStops={disabledStops}
+-          selectedStop={selectedGeneratedStop}
+-          onToggleStop={handleToggleStop}
+-          onSelectStop={setSelectedGeneratedStop}
+-          onRename={(name: string) => setGeneratedRoute((r) => r ? { ...r, name } : r)}
+-          onDelete={() => setGeneratedRoute(null)}
+-          onClose={() => setGeneratedRoute(null)}
+-        />
+-      ) : null}
+-    </div>
++    {/* GTFS validation — error/warning full modal */}
++    {validationResult && !validationResult.result.valid && (
++      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
++        <div className="mx-6 w-full max-w-lg rounded-[24px] glass-panel p-8">
++          <div className="mb-5 flex items-start gap-3">
++            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100">
++              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4 text-red-600" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
++                <circle cx="8" cy="8" r="6" />
++                <line x1="8" y1="5" x2="8" y2="8.5" />
++                <circle cx="8" cy="11" r="0.5" fill="currentColor" />
++              </svg>
++            </div>
++            <div className="flex-1 min-w-0">
++              <p className="text-base font-semibold text-stone-800">
++                GTFS Validation — {validationResult.context === "export" ? "Export" : "Import"}
++                {validationResult.context === "import" && " blocked"}
++              </p>
++              {/* Stats row */}
++              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-sm text-stone-500">
++                <span>{validationResult.result.stats.routes} routes</span>
++                <span>{validationResult.result.stats.trips} trips</span>
++                <span>{validationResult.result.stats.stops} stops</span>
++                <span>{validationResult.result.stats.stopTimes.toLocaleString()} stop-times</span>
++                {validationResult.result.stats.shapes > 0 && (
++                  <span>{validationResult.result.stats.shapes} shape pts</span>
++                )}
++              </div>
++              {/* Issue counts */}
++              <div className="mt-2 flex gap-3 text-sm">
++                {(() => {
++                  const errors = validationResult.result.issues.filter((i) => i.severity === "error").length;
++                  const warnings = validationResult.result.issues.filter((i) => i.severity === "warning").length;
++                  return (
++                    <>
++                      {errors > 0 && <span className="font-medium text-red-600">{errors} error{errors !== 1 ? "s" : ""}</span>}
++                      {warnings > 0 && <span className="font-medium text-amber-600">{warnings} warning{warnings !== 1 ? "s" : ""}</span>}
++                    </>
++                  );
++                })()}
++              </div>
++            </div>
++          </div>
+ 
+-    {/* Custom map controls — bottom right */}
+-    <div
+-      className="pointer-events-none absolute bottom-6 flex flex-col gap-1 transition-[right] duration-300 ease-in-out"
+-      style={{ right: selectedRoute || showGeneratedPanel ? "354px" : "24px" }}
+-    >
+-      {/* Bird's eye toggle */}
+-      <button
+-        onClick={() => {
+-          const map = mapRef.current;
+-          if (!map) return;
+-          const next = !isBirdsEye;
+-          setIsBirdsEye(next);
+-          map.easeTo({ pitch: next ? 0 : 40, bearing: next ? 0 : -10, duration: 600 });
+-        }}
+-        title="Bird's eye view"
+-        className={`pointer-events-auto flex h-[38px] w-[38px] items-center justify-center rounded-xl shadow transition-all ${isBirdsEye ? "bg-stone-800 text-white" : "bg-white text-stone-600 hover:bg-stone-50"
+-          }`}
+-      >
+-        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+-          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+-          <circle cx="12" cy="12" r="3" />
+-        </svg>
+-      </button>
+-      {/* Zoom controls */}
+-      <div className="pointer-events-auto flex flex-col overflow-hidden rounded-xl shadow">
+-        <button
+-          onClick={() => mapRef.current?.zoomIn()}
+-          title="Zoom in"
+-          className="flex h-[38px] w-[38px] items-center justify-center bg-white text-stone-600 text-lg font-light hover:bg-stone-50 border-b border-stone-200"
+-        >+</button>
+-        <button
+-          onClick={() => mapRef.current?.zoomOut()}
+-          title="Zoom out"
+-          className="flex h-[38px] w-[38px] items-center justify-center bg-white text-stone-600 text-lg font-light hover:bg-stone-50"
+-        >−</button>
+-      </div>
+-    </div>
++          {/* Issue list */}
++          {validationResult.result.issues.length > 0 && (
++            <ul className="mb-5 max-h-56 overflow-y-auto space-y-1.5 rounded-xl bg-stone-50 p-3">
++              {validationResult.result.issues.map((issue, i) => (
++                <li key={i} className="flex items-start gap-2 text-sm">
++                  <span className={`mt-px shrink-0 font-mono font-semibold ${issue.severity === "error" ? "text-red-500" : "text-amber-500"}`}>
++                    {issue.code}
++                  </span>
++                  <span className="text-stone-600 leading-relaxed">{issue.message}</span>
++                </li>
++              ))}
++            </ul>
++          )}
+ 
+-    {/* Generate Route / View Council — bottom centre */}
+-    {(hasSelection || councilHasRun) && (
+-      <div className="pointer-events-none absolute bottom-16 left-0 right-0 flex flex-col items-center gap-2">
+-        {hasSelection && !councilOpen && (
+-          <p className="text-[11px] text-stone-500 bg-white/80 rounded-full px-3 py-0.5 shadow-sm">Experimental feature</p>
+-        )}
+-        <div className="flex gap-3">
+-          {hasSelection && !councilOpen && (
++          <div className="flex justify-end">
+             <button
+-              onClick={() => void handleGenerateRoute()}
+-              disabled={isGenerating}
+-              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl bg-stone-900 px-8 text-base font-medium text-white shadow-lg transition-all hover:bg-stone-800"
++              onClick={() => setValidationResult(null)}
++              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
+             >
+-              <span className="text-xl">✦</span>
+-              {isGenerating ? "Generating..." : "Generate Route"}
++              {validationResult.context === "import" ? "Cancel import" : "Dismiss"}
+             </button>
++          </div>
++        </div>
++      </div>
++    )}
++
++    {/* New line modal */}
++    {showNewLineModal && (
++      <NewLineModal
++        onClose={() => setShowNewLineModal(false)}
++        onConfirm={(name, color, type, shortName) => {
++          const id = `custom-${customLineCounterRef.current++}`;
++          const newRoute: Route = {
++            id,
++            name,
++            shortName,
++            color,
++            textColor: "#ffffff",
++            type,
++            description: "Custom line",
++            frequency: "—",
++            stops: [],
++          };
++          setRoutes((prev) => [...prev, newRoute]);
++          handleSetDrawMode("normal");
++          setAddStationToLine(id);
++          setShowNewLineModal(false);
++        }}
++      />
++    )}
++  </div>
++);
++}
++      </div>
++    </div>
++    {/* Lines legend + neighbourhood panel — top left */}
++    <div className="absolute top-24 left-6 flex w-72 flex-col gap-2 pointer-events-auto shadow-2xl z-40">
++      <div className="rounded-[24px] glass-panel flex flex-col overflow-hidden shrink-0 transition-all" style={experimentalFeatures ? { height: isLinesExpanded ? linesHeight : '3.5rem' } : { maxHeight: isLinesExpanded ? "calc(100vh - 220px)" : '3.5rem' }}>
++        {/* sticky header */}
++        <button onClick={() => setIsLinesExpanded(!isLinesExpanded)} className="px-5 py-[0.875rem] shrink-0 flex items-center justify-between hover:bg-stone-50/50 transition-colors w-full text-left">
++          <div className="flex items-center gap-2">
++            <p className="text-lg font-bold text-stone-800 dark:text-stone-100">Lines</p>
++            {selectedStop && selectedRoute && (
++              <span className="flex items-center gap-1.5 rounded-full bg-stone-100 dark:bg-stone-800 px-2 py-0.5 text-[10px] font-semibold text-stone-600 dark:text-stone-300 animate-pulse">
++                <span className="h-1.5 w-1.5 rounded-full" style={{ background: selectedRoute.color }} />
++              </span>
++            )}
++          </div>
++          <svg viewBox="0 0 10 10" fill="currentColor" className={`h-3 w-3 text-stone-400 transition-transform ${isLinesExpanded ? "rotate-0" : "-rotate-90"}`}><path d="M2 3l3 4 3-4H2z" /></svg>
++        </button>
++        {/* scrollable content */}
++        {isLinesExpanded && (
++        <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4 border-t border-stone-200/50">
++          {/* ── Lines sections: grouped by type, custom lines merged in */}
++          {(
++            [
++              { key: "subway", label: "Subway / LRT", types: ["subway", "lrt"] as Route["type"][] },
++              { key: "bus", label: "Bus", types: ["bus"] as Route["type"][] },
++            ]
++          ).map(({ key, label, types }) => {
++            const isBusSection = types.includes("bus");
++            const baseRoutes = isBusSection
++              ? activeBusRoutes.filter((r) => types.includes(r.type)).map((r) => routes.find((er) => er.id === r.id) ?? r)
++              : (useImportedMetro ? [] : BUS_ROUTES.filter((r) => types.includes(r.type)).map((r) => routes.find((er) => er.id === r.id) ?? r));
++            const sectionRoutes = [
++              ...baseRoutes,
++              ...routes.filter((r) => types.includes(r.type) && !baseRoutes.some((br) => br.id === r.id)),
++            ];
++            if (sectionRoutes.length === 0) return null;
++            const allHidden = sectionRoutes.every((r) => hiddenRoutes.has(r.id));
++            const collapsed = collapsedSections[key] ?? false;
++            return (
++              <div key={key} className="mb-2">
++                <div className="flex items-center gap-1 mb-1">
++                  <button
++                    onClick={() => setCollapsedSections((prev) => ({ ...prev, [key]: !collapsed }))}
++                    className="flex items-center gap-1 flex-1 text-left"
++                  >
++                    <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-stone-400 transition-transform shrink-0 ${collapsed ? "-rotate-90" : ""}`}>
++                      <path d="M2 3l3 4 3-4H2z" />
++                    </svg>
++                    <span className="text-xs font-semibold text-stone-500 uppercase tracking-wide">{label}</span>
++                  </button>
++                  <button
++                    title={allHidden ? "Show all" : "Hide all"}
++                    onClick={() => setHiddenRoutes((prev) => {
++                      const next = new Set(prev);
++                      if (allHidden) sectionRoutes.forEach((r) => next.delete(r.id));
++                      else sectionRoutes.forEach((r) => next.add(r.id));
++                      return next;
++                    })}
++                    className="p-0.5 text-stone-400 hover:text-stone-700 transition-colors"
++                  >
++                    {allHidden ? (
++                      <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
++                        <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
++                      </svg>
++                    ) : (
++                      <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
++                        <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
++                      </svg>
++                    )}
++                  </button>
++                </div>
++                {!collapsed && (
++                  <ul className="space-y-0.5 pl-4">
++                    {sectionRoutes.map((r) => {
++                      const isActive = addStationToLine === r.id;
++                      const isHidden = hiddenRoutes.has(r.id);
++                      const inRoutesState = routes.some((route) => route.id === r.id);
++                      const promoteIfNeeded = () => {
++                        if (!inRoutesState) {
++                          const busRoute = activeBusRoutes.find((br) => br.id === r.id);
++                          if (busRoute) setRoutes((prev) => [...prev, { ...busRoute }]);
++                        }
++                      };
++                      return (
++                        <li
++                          key={r.id}
++                          className="group"
++                          ref={(el) => {
++                            if (selectedRoute?.id === r.id && el) {
++                              el.scrollIntoView({ block: "nearest", behavior: "smooth" });
++                            }
++                          }}
++                        >
++                          {/* Highlight row when this route is selected via map click */}
++                          <div
++                            className={`flex items-center gap-2 rounded-lg px-1 py-0.5 transition-all ${selectedRoute?.id === r.id
++                                ? "bg-stone-50 dark:bg-stone-800 ring-1"
++                                : ""
++                              }`}
++                            style={selectedRoute?.id === r.id ? { borderLeft: `3px solid ${r.color}`, paddingLeft: "6px" } : {}}
++                          >
++                            <button
++                              title={isActive ? "Deselect line" : "Select to add stations"}
++                              onClick={() => {
++                                if (!isActive) {
++                                  handleSetDrawMode("normal");
++                                  snapshotHistory();
++                                  // Auto-show the route if it's hidden
++                                  if (isHidden) setHiddenRoutes((prev) => { const next = new Set(prev); next.delete(r.id); return next; });
++                                  promoteIfNeeded();
++                                }
++                                setAddStationToLine(isActive ? null : r.id);
++                              }}
++                              className={`flex h-5 min-w-5 shrink-0 items-center justify-center rounded-full px-1 transition-all ${isActive ? "ring-2 ring-offset-1" : isHidden ? "opacity-30" : "opacity-60 hover:opacity-100"}`}
++                              style={{ background: r.color, ...(isActive ? { outline: `2px solid ${r.color}`, outlineOffset: "2px" } : {}) }}
++                            >
++                              <span className="text-[11px] font-bold leading-none whitespace-nowrap" style={{ color: r.textColor ?? "#ffffff" }}>{r.shortName}</span>
++                            </button>
++                            <button
++                              className={`flex-1 truncate text-left text-sm transition-colors ${isActive ? "font-semibold text-stone-900" : isHidden ? "text-stone-300" : "text-stone-600 hover:text-stone-900"}`}
++                              onClick={() => setSelectedRoute(r)}
++                            >{r.name}</button>
++                            <div className={`flex items-center overflow-hidden transition-[max-width] duration-150 ${isActive ? "max-w-16" : "max-w-0 group-hover:max-w-16"}`}>
++                              <button
++                                title={isActive ? "Stop editing" : "Edit line"}
++                                onClick={() => {
++                                  if (!isActive) {
++                                    handleSetDrawMode("normal");
++                                    snapshotHistory();
++                                    if (isHidden) setHiddenRoutes((prev) => { const next = new Set(prev); next.delete(r.id); return next; });
++                                    promoteIfNeeded();
++                                  }
++                                  setAddStationToLine(isActive ? null : r.id);
++                                }}
++                                className={`p-0.5 transition-opacity ${isActive ? "opacity-100 text-stone-700" : "opacity-0 group-hover:opacity-100 text-stone-300 hover:text-stone-600"}`}
++                              >
++                                <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round" strokeLinejoin="round"><path d="M8.5 1.5l2 2L4 10H2v-2L8.5 1.5z" /></svg>
++                              </button>
++                              <button
++                                title={isHidden ? "Show" : "Hide"}
++                                onClick={() => setHiddenRoutes((prev) => { const next = new Set(prev); isHidden ? next.delete(r.id) : next.add(r.id); return next; })}
++                                className="opacity-0 group-hover:opacity-100 p-0.5 text-stone-300 hover:text-stone-600 transition-opacity"
++                              >
++                                {isHidden ? (
++                                  <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><path d="M1 1l10 10M5 5.2A2 2 0 0 0 6.8 7M3.2 3.3C2.2 4 1.4 4.9 1 6c1 2 3 3.5 5 3.5a6 6 0 0 0 2.4-.5M4.5 1.7A6 6 0 0 1 6 1.5c2 0 4 1.5 5 3.5-.4.8-.9 1.4-1.5 2" /></svg>
++                                ) : (
++                                  <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.4" strokeLinecap="round"><path d="M1 6c1-2 3-3.5 5-3.5S10 4 11 6c-1 2-3 3.5-5 3.5S2 8 1 6z" /><circle cx="6" cy="6" r="1.8" /></svg>
++                                )}
++                              </button>
++                            </div>
++                          </div>
++                          {/* Selected stop indicator under the route row */}
++                          {selectedRoute?.id === r.id && selectedStop && (
++                            <div className="ml-7 mt-0.5 mb-1 flex items-center gap-1.5">
++                              <span className="h-1.5 w-1.5 rounded-full animate-pulse shrink-0" style={{ background: r.color }} />
++                              <span className="text-[11px] truncate font-medium" style={{ color: r.color }}>
++                                {selectedStop}
++                              </span>
++                            </div>
++                          )}
++                        </li>
++                      );
++                    })}
++                  </ul>
++                )}
++              </div>
++            );
++          })}
++
++          {generatedRoute && (
++            <div className="mt-1 border-t border-stone-100 pt-2">
++              <li
++                className="flex cursor-pointer items-center gap-2 text-sm text-stone-600 hover:text-stone-900 list-none"
++                onClick={() => setSelectedRoute(null)}
++              >
++                <span className="h-2 w-4 shrink-0 rounded-full" style={{ background: generatedRoute.color }} />
++                <span className="truncate">{generatedRoute.name}</span>
++              </li>
++            </div>
+           )}
+-          {hasSelection && !councilOpen && (
+-            <button
+-              onClick={handleStartCouncil}
+-              disabled={councilStreaming}
+-              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-stone-300 bg-white px-6 text-base font-medium text-stone-700 shadow-lg transition-all hover:bg-stone-50 disabled:opacity-70"
++        </div>
++        {/* sticky footer — always visible */}
++        <div className="shrink-0 px-4 pb-4 pt-2 border-t border-stone-100 space-y-1.5">
++          <label className="flex items-center justify-between rounded-lg border border-stone-200 px-2 py-1.5 text-xs text-stone-600">
++            <span className="font-medium">Bus Data</span>
++            <select
++              value={busDataMode}
++              onChange={(e) => setBusDataMode(e.target.value as "archive" | "builtin")}
++              className="rounded border border-stone-200 bg-white px-1.5 py-0.5 text-xs text-stone-700"
+             >
+-              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+-                <path d="M8 1.5l1.8 3.7 4.1.6-3 2.9.7 4.1L8 10.9 4.4 12.8l.7-4.1-3-2.9 4.1-.6L8 1.5z" />
+-              </svg>
+-              {councilStreaming ? "Researching..." : "Deep Research"}
+-            </button>
+-          )}
+-          {councilHasRun && !councilOpen && (
++              <option value="archive" disabled={archiveBusRoutes.length === 0}>Archive</option>
++              <option value="builtin">Built-in</option>
++            </select>
++          </label>
++          <button
++            onClick={() => setShowNewLineModal(true)}
++            className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-stone-900 py-2 text-sm font-semibold text-white hover:bg-stone-700 transition-colors"
++          >
++            <span className="text-base leading-none">+</span>
++            New Line
++          </button>
++          {advancedMode && (
+             <button
+-              onClick={handleViewCouncil}
+-              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-stone-300 bg-white px-6 text-base font-medium text-stone-700 shadow-lg transition-all hover:bg-stone-50"
++              onClick={() => setShowGameMode(true)}
++              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-violet-200 bg-violet-50 py-1.5 text-xs font-semibold text-violet-700 hover:bg-violet-100 transition-colors"
+             >
+-              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+-                <circle cx="8" cy="8" r="6.5" /><path d="M8 4.5V8l2.5 2" />
+-              </svg>
+-              View Council
++              🎮 Game Mode
+             </button>
+           )}
+         </div>
+       </div>
+-    )}
+-
+-
+-    {/* Station popup */}
+-    {stationPopup && (
+-      <StationPopup
+-        popup={stationPopup}
+-        allRoutes={routes}
+-        stationPopulations={stationPopulations}
+-        isDeletable={true}
+-        connectedRoutes={
+-          routes.filter((r) =>
+-            r.id !== stationPopup.routeId &&
+-            r.stops.some((s) => s.name === stationPopup.name)
+-          )
+-        }
+-        onRemoveTransfer={(targetRouteId) => {
+-          handleDeleteStop(stationPopup.name, targetRouteId);
+-        }}
+-        onClose={() => setStationPopup(null)}
+-        onDelete={() => { handleDeleteStop(stationPopup.name, stationPopup.routeId); setStationPopup(null); }}
+-        onAddTransfer={(targetRouteId) => {
+-          const { name, coords } = stationPopup;
+-          // Add this station to the target route's stops (terminus-aware)
+-          snapshotHistory();
+-          setRoutes((prev) => prev.map((r) => {
+-            if (r.id !== targetRouteId) return r;
+-            // Skip if already present
+-            if (r.stops.some((s) => s.name === name)) return r;
+-            const newStop = { name, coords };
+-            if (r.stops.length === 0) return { ...r, stops: [newStop] };
+-            const first = r.stops[0]!;
+-            const last = r.stops[r.stops.length - 1]!;
+-            const dFirst = haversineKm(coords, first.coords);
+-            const dLast = haversineKm(coords, last.coords);
+-            const roadSnapped = r.type === "bus";
+-            const newStops = dFirst < dLast ? [newStop, ...r.stops] : [...r.stops, newStop];
+-            return { ...r, stops: newStops, shape: roadSnapped ? r.shape : undefined };
+-          }));
+-          setStationPopup(null);
+-        }}
+-      />
+-    )}
+ 
++      {experimentalFeatures && (
++        <div
++          className="h-2.5 flex items-center justify-center group shrink-0 cursor-row-resize"
++          onMouseDown={(e) => {
++            e.preventDefault();
++            const startY = e.clientY;
++            const startH = linesHeightRef.current;
++            const containerH = window.innerHeight - 60;
++            const onMove = (ev: MouseEvent) => {
++              const next = Math.max(80, Math.min(containerH - 80, startH + ev.clientY - startY));
++              linesHeightRef.current = next;
++              setLinesHeight(next);
++            };
++            const onUp = () => {
++              document.removeEventListener("mousemove", onMove);
++              document.removeEventListener("mouseup", onUp);
++            };
++            document.addEventListener("mousemove", onMove);
++            document.addEventListener("mouseup", onUp);
++          }}
++        >
++          <div className="h-1 w-8 rounded-full bg-stone-200 group-hover:bg-stone-400 transition-colors" />
++        </div>
++      )}
+ 
+-    {/* Chat panel — bottom right, above zoom controls */}
+-    <ChatPanel
+-      open={councilOpen}
+-      onClose={() => setCouncilOpen(false)}
+-      startNew={councilStartNew}
+-      neighbourhoodNames={
+-        [...selectedNeighbourhoods].map(
+-          (code) => neighbourhoodsGeoJSONRef.current?.features.find(
+-            (f) => f.properties?.AREA_SHORT_CODE === code
+-          )?.properties?.AREA_NAME ?? code
+-        )
+-      }
+-      stationNames={[...selectedStations].map((s) => s.split("::")[0]!)}
+-      existingLineStops={routes.flatMap((r) =>
+-        r.stops.map((s) => ({ name: s.name, coords: s.coords, route: r.name }))
++      {experimentalFeatures && (
++        <ExperimentalPanel
++          routes={routes}
++          hiddenRoutes={hiddenRoutes}
++          selectedRoute={selectedRoute}
++          stationPopulations={stationPopulations}
++          showCoverageZones={showCoverageZones}
++          onToggleCoverageZones={setShowCoverageZones}
++          showServiceHeatmap={showServiceHeatmap}
++          onToggleServiceHeatmap={setShowServiceHeatmap}
++          onZoomToCity={(lat, lng, zoom) => mapRef.current?.flyTo({ center: [lng, lat], zoom: zoom ?? 11, duration: 1200 })}
++          style={{ maxHeight: `calc(100vh - 48px - ${linesHeight}px - 10px)` }}
++          isochroneOrigin={isochroneOrigin}
++          onSetIsochroneOrigin={setIsochroneOrigin}
++          isochroneMinutes={isochroneMinutes}
++          onSetIsochroneMinutes={setIsochroneMinutes}
++          showCatchment={showCatchment}
++          onToggleCatchment={setShowCatchment}
++          catchmentRadius={catchmentRadius}
++          onSetCatchmentRadius={setCatchmentRadius}
++          showDisruption={showDisruption}
++          onToggleDisruption={setShowDisruption}
++          disruptionRadius={disruptionRadius}
++          onSetDisruptionRadius={setDisruptionRadius}
++          disruptionRouteId={disruptionRouteId}
++          onSetDisruptionRouteId={setDisruptionRouteId}
++          measureMode={measureMode}
++          onToggleMeasureMode={setMeasureMode}
++          measureDistanceKm={measureDistanceKm}
++          imperial={imperial}
++          pickingIsochroneOrigin={pickingIsochroneOrigin}
++          onStartPickIsochroneOrigin={() => setPickingIsochroneOrigin(true)}
++          onExportMapPng={exportMapPng}
++          onExportMapPdf={exportMapPdf}
++          onExportSchematic={exportSchematicSvg}
++          onCopyShareLink={copyShareLink}
++          shareLinkCopied={shareLinkCopied}
++          isoMode={isoMode}
++          onSetIsoMode={setIsoMode}
++          onSimUpdate={(hour, activeIds) => setSimState(hour !== null ? { hour, activeIds } : null)}
++        />
+       )}
+-      routePanelOpen={generatedRoute !== null}
+-      onRoutePreview={(routes) => {
+-        if (!routes) {
+-          setCouncilPreview(null);
+-          return;
+-        }
+-        const anchor = getCurrentPlanningAnchor();
+-        const normalized = routes
+-          .map((r) => {
+-            const base = normalizeParsedRoute(r, anchor);
+-            const covered = enforceSelectionCoverage(base.stops);
+-            const pruned = pruneOffTargetStops(covered);
+-            const coveredAgain = enforceSelectionCoverage(pruned);
+-            const ordered = optimizeStopSequence(coveredAgain);
+-            return { ...base, stops: ordered };
+-          })
+-          .filter((r) => r.stops.length >= 2);
+-        setCouncilPreview(normalized.length > 0 ? normalized : null);
+-      }}
+-      onStreamingChange={setCouncilStreaming}
+-      onToolCall={(evt) => onToolCallRef.current(evt)}
+-      onAddRoute={(parsed: ParsedRoute) => {
+-        const anchor = getCurrentPlanningAnchor();
+-        const normalized = normalizeParsedRoute(parsed, anchor);
+-        const covered = { ...normalized, stops: enforceSelectionCoverage(normalized.stops) };
+-        if (covered.stops.length < 2) return;
+-        const id = `custom-${customLineCounterRef.current++}`;
+-        const pruned = pruneOffTargetStops(covered.stops);
+-        const optimized = optimizeStopsForCostAndDemand(pruned);
+-        const coveredAgain = enforceSelectionCoverage(optimized);
+-        const stops = optimizeStopSequence(coveredAgain);
+-        let totalKm = 0;
+-        for (let i = 1; i < stops.length; i++) {
+-          totalKm += haversineKm(stops[i - 1]!.coords, stops[i]!.coords);
+-        }
+-        const costModel = estimateCostModel(covered.type, totalKm, stops.length);
+-        const costStr = formatInrCrores(costModel.totalCrores);
+-        const buildYears = covered.type === "subway" ? Math.ceil(totalKm * 1.2 + 3) : covered.type === "lrt" ? Math.ceil(totalKm * 0.6 + 2) : Math.ceil(totalKm * 0.1 + 1);
+-        const prRaw = parsed.prScore ?? 20;
+-        const prNorm = Math.round((prRaw / 40) * 10);
+-        const approvalChance = Math.max(15, Math.min(92, 85 - prRaw * 1.5));
+-        const minutesSaved = Math.round(totalKm * (covered.type === "subway" ? 3.5 : 2));
+-        const estimatedDailyRidership = Math.max(12_000, stops.length * (covered.type === "subway" ? 9_000 : covered.type === "lrt" ? 6_000 : 3_000));
+-        const annualSavingsRupees = Math.round(Math.max(5, minutesSaved) * estimatedDailyRidership * 365 * 1.5);
+-        const dollarsSaved = formatInrAnnual(annualSavingsRupees);
+-        const newCustomLine: Route = {
+-          id,
+-          name: covered.name,
+-          shortName: covered.name.slice(0, 2).toUpperCase(),
+-          color: covered.color,
+-          textColor: "#ffffff",
+-          type: covered.type,
+-          description: `${costStr} · ${buildYears}yr build · Approval ${Math.round(approvalChance)}% · PR ${prNorm}/10`,
+-          frequency: `−${minutesSaved}min commute`,
+-          stops,
+-        };
+-        setRoutes((prev) => [...prev, newCustomLine]);
+-        // Also set generatedRoute for the stats panel
+-        setGeneratedRoute({
+-          id,
+-          name: covered.name,
+-          shortName: covered.name.slice(0, 2).toUpperCase(),
+-          textColor: "#ffffff",
+-          description: `${costStr} · ${buildYears}yr build`,
+-          frequency: `−${minutesSaved}min commute`,
+-          color: covered.color,
+-          type: covered.type,
+-          stops,
+-          stats: {
+-            cost: costStr,
+-            timeline: `${buildYears} yrs`,
+-            costedTimeline: `${Math.ceil(buildYears * 1.3)} yrs w/ contingency`,
+-            minutesSaved,
+-            dollarsSaved,
+-            percentageChance: Math.round(approvalChance),
+-            prNightmareScore: prNorm,
+-          },
+-        });
+-        setCouncilHasRun(true);
+-      }}
+-    />
+ 
+-    {/* Import / Export — top right */}
+-    <div className="pointer-events-none absolute top-5 right-6 z-10 flex items-start gap-2">
++    </div>
+ 
+-      {/* ── Wide screens: two full-width buttons ── */}
+-      <button
+-        onClick={handleImport}
+-        className="pointer-events-auto hidden lg:flex h-13 items-center gap-2 rounded-xl border border-[#D7D7D7] bg-white px-4 text-base font-normal text-stone-500 shadow-sm hover:text-stone-800 transition-colors"
+-      >
+-        <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-          <path d="M8 2v8M5 7l3 3 3-3" /><rect x="2" y="11" width="12" height="3" rx="1" fill="none" />
+-        </svg>
+-        Import
+-      </button>
+-      <div className="pointer-events-auto hidden lg:flex flex-col gap-1.5">
+-        <button
+-          onClick={handleExport}
+-          disabled={exportProgress !== null}
+-          className="flex h-13 items-center gap-2 rounded-xl border border-[#D7D7D7] bg-white px-4 text-base font-normal text-stone-500 shadow-sm hover:text-stone-800 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
+-        >
+-          <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-            <path d="M8 10V2M5 5l3-3 3 3" /><rect x="2" y="11" width="12" height="3" rx="1" fill="none" />
+-          </svg>
+-          Export
+-          {hasUnsaved && (
+-            <span className="ml-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" title="Unsaved changes" />
+-          )}
+-        </button>
+-        {exportProgress !== null && (
+-          <div className="h-1 w-full overflow-hidden rounded-full bg-stone-200">
+-            <div
+-              className="h-full rounded-full bg-stone-700 transition-all duration-150"
+-              style={{ width: `${exportProgress}%` }}
+-            />
+-          </div>
+-        )}
++    {/* Financial Dashboard — bottom-left above neighbourhood panel */}
++    <div className="pointer-events-none absolute bottom-6 left-6 z-20 flex flex-col items-start gap-3">
++      <div className="pointer-events-auto">
++        <FinancialDashboard routes={routes} />
+       </div>
++      {focusedNeighbourhood && (
++        <div className="pointer-events-auto">
++          <NeighbourhoodPanel
++            name={focusedNeighbourhood.name}
++            lat={focusedNeighbourhood.lat}
++            lng={focusedNeighbourhood.lng}
++            geometry={focusedNeighbourhood.geometry}
++            wardProperties={focusedNeighbourhood.properties}
++            popRawData={popRawData}
++            trafficFeatures={trafficGeoJSON?.features ?? []}
++            onClose={() => setFocusedNeighbourhood(null)}
++          />
++        </div>
++      )}
++    </div>
+ 
+-      {/* ── Narrow screens: single icon button → dropdown ── */}
+-      <div ref={ieDropdownRef} className="pointer-events-auto relative lg:hidden">
+-        <button
+-          onClick={() => setShowIEDropdown((v) => !v)}
+-          className="flex h-13 w-13 items-center justify-center rounded-xl border border-[#D7D7D7] bg-white text-stone-500 shadow-sm hover:text-stone-800 transition-colors"
+-          aria-label="Import / Export"
+-        >
+-          {/* Upload/download stacked arrows */}
+-          <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-            <path d="M5 6l3-3 3 3M11 10l-3 3-3-3" />
+-          </svg>
+-          {hasUnsaved && (
+-            <span className="absolute top-2 right-2 h-1.5 w-1.5 rounded-full bg-amber-400" />
+-          )}
+-        </button>
++    {showGameMode && <GameMode routes={routes} onClose={() => setShowGameMode(false)} />}
++    {showChangelog && <ChangelogModal onClose={() => setShowChangelog(false)} />}
++    {showFeedback && <FeedbackModal onClose={() => setShowFeedback(false)} />}
+ 
+-        {showIEDropdown && (
+-          <div className="absolute right-0 top-full mt-1.5 w-44 overflow-hidden rounded-xl border border-[#D7D7D7] bg-white shadow-lg">
++    {/* Reset confirmation */}
++    {showResetConfirm && (
++      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
++        <div className="mx-6 w-full max-w-sm rounded-[24px] glass-panel p-8">
++          <div className="mb-1 flex items-center gap-2.5">
++            <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100">
++              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4 text-red-600" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
++                <path d="M2 4h12M5 4V2h6v2M6 7v5M10 7v5M3 4l1 9a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1l1-9" />
++              </svg>
++            </div>
++            <p className="text-sm font-semibold text-stone-800">Reset project?</p>
++          </div>
++          <p className="mb-1 pl-10.5 text-sm text-stone-500">
++            This removes all custom lines and restores the default network. <span className="font-medium text-stone-700">This cannot be undone.</span>
++          </p>
++          <p className="mb-5 pl-10.5 text-sm text-amber-600">
++            We recommend exporting your work first.
++          </p>
++          <div className="flex justify-end gap-2">
++            <button
++              onClick={() => setShowResetConfirm(false)}
++              className="rounded-xl border border-[#D7D7D7] px-4 py-2 text-sm font-medium text-stone-600 hover:text-stone-800 transition-colors"
++            >
++              Cancel
++            </button>
+             <button
+-              onClick={() => { setShowIEDropdown(false); handleImport(); }}
+-              className="flex w-full items-center gap-3 px-4 py-3 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-800 transition-colors"
++              onClick={() => { handleExport(); setShowResetConfirm(false); }}
++              className="rounded-xl border border-[#D7D7D7] px-4 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 transition-colors"
+             >
+-              <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                <path d="M8 2v8M5 7l3 3 3-3" /><rect x="2" y="11" width="12" height="3" rx="1" fill="none" />
+-              </svg>
+-              Import
++              Export first
+             </button>
+-            <div className="mx-3 h-px bg-stone-100" />
+             <button
+-              onClick={() => { setShowIEDropdown(false); handleExport(); }}
+-              disabled={exportProgress !== null}
+-              className="flex w-full items-center gap-3 px-4 py-3 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-800 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
++              onClick={() => {
++                // Clean up GO layers if currently shown
++                if (showGoTrain) {
++                  const map = mapRef.current;
++                  if (map) GO_TRAIN_ROUTES.forEach((r) => {
++                    [`route-shadow-${r.id}`, `route-outline-${r.id}`, `route-line-${r.id}`, `route-shimmer-${r.id}`, `stops-ring-${r.id}`, `stops-selected-${r.id}`, `stops-dot-${r.id}`, `underground-line-${r.id}`, `portals-dot-${r.id}`].forEach((id) => { if (map.getLayer(id)) map.removeLayer(id); });
++                    [`route-${r.id}`, `stops-${r.id}`, `underground-${r.id}`, `portals-${r.id}`].forEach((id) => { if (map.getSource(id)) map.removeSource(id); });
++                  });
++                  setShowGoTrain(false);
++                }
++                setRoutes([
++                  ...ROUTES.filter((r) => r.type !== "bus"),
++                ]);
++                setShowResetConfirm(false);
++              }}
++              className="rounded-xl bg-red-600 px-4 py-2 text-sm font-medium text-white hover:bg-red-500 transition-colors"
+             >
+-              <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                <path d="M8 10V2M5 5l3-3 3 3" /><rect x="2" y="11" width="12" height="3" rx="1" fill="none" />
+-              </svg>
+-              Export
+-              {hasUnsaved && (
+-                <span className="ml-auto h-1.5 w-1.5 shrink-0 rounded-full bg-amber-400" />
+-              )}
++              Reset
+             </button>
+-            {exportProgress !== null && (
+-              <div className="mx-3 mb-2 h-1 overflow-hidden rounded-full bg-stone-200">
+-                <div
+-                  className="h-full rounded-full bg-stone-700 transition-all duration-150"
+-                  style={{ width: `${exportProgress}%` }}
+-                />
+-              </div>
+-            )}
+           </div>
+-        )}
++        </div>
++      </div>
++    )}
++
++    {/* Add-station notification — below top-center toolbar */}
++    {addStationToLine && (
++      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
++        <div className="pointer-events-auto flex flex-col overflow-hidden rounded-xl border border-indigo-200 bg-indigo-50 shadow-sm">
++          <div className="flex items-center gap-3 px-4 py-2.5 text-sm text-indigo-700">
++            <span>{snapProgress?.routeId === addStationToLine ? "Placing…" : "Click map to add station"}</span>
++            <span className="h-4 w-px bg-indigo-200" />
++            <button
++              onClick={() => setAddStationToLine(null)}
++              className="font-semibold hover:text-indigo-900 transition-colors"
++            >
++              Done
++            </button>
++          </div>
++          {snapProgress?.routeId === addStationToLine && (
++            <div className="h-0.5 bg-indigo-100">
++              <div
++                className="h-full bg-indigo-400 transition-[width] duration-500 ease-out"
++                style={{ width: `${snapProgress.pct}%` }}
++              />
++            </div>
++          )}
++        </div>
++      </div>
++    )}
++
++    {/* Add-portal notification — below top-center toolbar */}
++    {addPortalToLine && (
++      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
++        <div className="pointer-events-auto flex items-center gap-3 rounded-xl border border-stone-300 bg-stone-800 px-4 py-2.5 text-sm text-white shadow-sm">
++          <span>Click route to place portal marker</span>
++          <span className="h-4 w-px bg-stone-600" />
++          <button
++            onClick={() => setAddPortalToLine(null)}
++            className="font-semibold hover:text-stone-300 transition-colors"
++          >
++            Done
++          </button>
++        </div>
+       </div>
++    )}
+ 
+-      {/* ── Settings menu ── */}
+-      <div ref={settingsMenuRef} className="pointer-events-auto relative">
++    {/* Bottom-Center tool dock */}
++    <div className="pointer-events-none absolute bottom-6 left-1/2 -translate-x-1/2 flex flex-row items-end gap-3 z-40">
++      {/* Heatmap toggle */}
++      <div className="group relative flex items-center justify-end">
+         <button
+-          onClick={() => setShowSettingsMenu((v) => !v)}
+-          className={`flex h-13 w-13 items-center justify-center rounded-xl border bg-white shadow-sm transition-colors ${showSettingsMenu ? "border-stone-400 text-stone-800" : "border-[#D7D7D7] text-stone-500 hover:text-stone-800"}`}
+-          aria-label="Settings"
++          onClick={() => setShowHeatmap((v) => !v)}
++          className={`pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-white dark:bg-stone-900 border border-stone-200 shadow-md transition-all hover:bg-stone-50 ${showHeatmap ? "text-red-500" : "text-stone-400"}`}
+         >
+-          <svg viewBox="0 0 24 24" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.75" strokeLinecap="round" strokeLinejoin="round">
+-            <circle cx="12" cy="12" r="3" />
+-            <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06A1.65 1.65 0 0 0 4.68 15a1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06A1.65 1.65 0 0 0 9 4.68a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06A1.65 1.65 0 0 0 19.4 9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
++          <svg viewBox="0 0 24 24" fill="none" className="h-5 w-5 stroke-current" strokeWidth="1.5">
++            <path d="M12 2C8.13 2 5 5.13 5 9c0 5.25 7 13 7 13s7-7.75 7-13c0-3.87-3.13-7-7-7Z" />
++            <circle cx="12" cy="9" r="2.5" />
+           </svg>
+         </button>
++        <div className="pointer-events-none absolute bottom-full mb-3 left-1/2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++          Population Density
++        </div>
++      </div>
+ 
+-        {showSettingsMenu && (
+-          <div className="max-h-[calc(75vh-5rem)] overflow-y-auto absolute right-0 top-full mt-1.5 w-60 rounded-xl border border-[#D7D7D7] bg-white shadow-lg z-30">
+-            {/* Account section 
+-              <div className="px-4 py-3 border-b border-stone-100">
+-                {authLoading ? (
+-                  <div className="h-8 w-full animate-pulse rounded-lg bg-stone-100" />
+-                ) : authUser ? (
+-                  <div className="flex items-center gap-2.5">
+-                    {authUser.picture ? (
+-                      <Image src={authUser.picture} alt={authUser.name ?? "User"} width={28} height={28} className="h-7 w-7 rounded-full object-cover shrink-0" />
+-                    ) : (
+-                      <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-indigo-100 text-xs font-semibold text-indigo-600">
+-                        {(authUser.name ?? authUser.email ?? "U")[0]?.toUpperCase()}
+-                      </div>
+-                    )}
+-                    <div className="min-w-0 flex-1">
+-                      <p className="truncate text-sm font-medium text-stone-800">{authUser.name ?? authUser.email}</p>
+-                      <a href="/auth/logout" className="text-xs text-stone-400 hover:text-stone-600 transition-colors">Sign out</a>
+-                    </div>
+-                  </div>
+-                ) : <></>: (
+-                  <a
+-                    href="/auth/login"
+-                    className="flex w-full items-center gap-2 rounded-lg bg-stone-800 px-3 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
+-                  >
+-                    <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                      <circle cx="8" cy="5" r="3" /><path d="M2 13.5c0-2.5 2.7-4.5 6-4.5s6 2 6 4.5" />
+-                    </svg>
+-                    Sign in
+-                  </a>
+-                )*/}
+-
+-            {/* Map layers */}
+-            <div className="border-b border-stone-100 py-3">
+-              <p className="px-4 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-widest text-stone-300">Map layers</p>
+-              {([
+-                ["Coverage zones", showCoverageZones, () => setShowCoverageZones((v) => !v), "sky"] as const,
+-                ["Service heatmap", showServiceHeatmap, () => setShowServiceHeatmap((v) => !v), "orange"] as const,
+-                ["Live vehicles", showLiveVehicles, () => setShowLiveVehicles((v) => !v), "emerald"] as const,
+-                ["Catchment circles", showCatchment, () => setShowCatchment((v) => !v), "emerald"] as const,
+-                ["Disruption zones", showDisruption, () => setShowDisruption((v) => !v), "rose"] as const,
+-                ["Measure distance", measureMode, () => setMeasureMode((v) => !v), "amber"] as const,
+-              ] as [string, boolean, () => void, string][]).map(([label, on, toggle]) => (
+-                <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
+-                  <span>{label}</span>
+-                  <span className={`relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${highContrast ? (on ? "bg-yellow-400" : "bg-black ring-2 ring-white") : (on ? "bg-stone-700" : "bg-stone-200")}`}>
+-                    <span className={`absolute top-0.5 h-3 w-3 rounded-full shadow transition-transform ${highContrast ? (on ? "bg-black translate-x-3.5" : "bg-white translate-x-0.5") : (on ? "bg-white translate-x-3.5" : "bg-white translate-x-0.5")}`} />
+-                  </span>
+-                </button>
+-              ))}
+-            </div>
+-
+-            {/* App settings */}
+-            <div className="border-b border-stone-100 py-1">
+-              <p className="px-4 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-widest text-stone-300">App</p>
+-              {([
+-                ["Dark mode", darkMode, () => setDarkMode((v) => !v)],
+-                ["High contrast", highContrast, () => setHighContrast((v) => !v)],
+-                ["Imperial units", imperial, () => setImperial((v) => !v)],
+-                ["Tools panel", advancedMode, () => { const next = !advancedMode; setAdvancedMode(next); setExperimentalFeatures(next); }],
+-                ...(experimentalFeatures ? [["GO Transit", showGoTrain, () => setShowGoTrain((v) => !v)] as [string, boolean, () => void]] : []),
+-              ] as [string, boolean, () => void][]).map(([label, on, toggle]) => (
+-                <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
+-                  <span>{label}</span>
+-                  <span className={`relative inline-flex h-4 w-7 shrink-0 rounded-full transition-colors ${highContrast ? (on ? "bg-yellow-400" : "bg-black ring-2 ring-white") : (on ? "bg-stone-700" : "bg-stone-200")}`}>
+-                    <span className={`absolute top-0.5 h-3 w-3 rounded-full shadow transition-transform ${highContrast ? (on ? "bg-black translate-x-3.5" : "bg-white translate-x-0.5") : (on ? "bg-white translate-x-3.5" : "bg-white translate-x-0.5")}`} />
+-                  </span>
+-                </button>
+-              ))}
+-            </div>
+-
+-            {/* Danger zone */}
+-            <div className="border-b border-stone-100 py-1">
++      {/* Map Style Picker */}
++      <div className="group relative pointer-events-auto flex items-center justify-end">
++        <button
++          onClick={() => setShowStylePicker((v) => !v)}
++          className="flex h-12 w-12 items-center justify-center rounded-full bg-white dark:bg-stone-900 border border-stone-200 shadow-md transition-all hover:bg-stone-50"
++        >
++          <svg viewBox="0 0 20 20" fill="none" className="h-5 w-5 text-stone-600" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
++            <rect x="2" y="2" width="7" height="7" rx="1.5" /><rect x="11" y="2" width="7" height="7" rx="1.5" /><rect x="2" y="11" width="7" height="7" rx="1.5" /><rect x="11" y="11" width="7" height="7" rx="1.5" />
++          </svg>
++        </button>
++        <div className="pointer-events-none absolute bottom-full mb-3 left-1/2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++          Map Style
++        </div>
++        {showStylePicker && (
++          <div className="absolute right-full mr-3 top-0 z-50 w-56 overflow-hidden rounded-[20px] bg-white border border-stone-200 shadow-lg">
++            {(
++              [
++                { id: "streets", label: "Streets", desc: "Full colored street map", icon: "🗺️" },
++                { id: "dark", label: "Dark", desc: "Dark transit planner view", icon: "🌙" },
++                { id: "satellite", label: "Satellite", desc: "Aerial satellite imagery", icon: "🛰️" },
++                { id: "satellite-streets", label: "Satellite + Streets", desc: "Aerial + road labels", icon: "🌍" },
++              ] as const
++            ).map(({ id, label, desc, icon }) => (
+               <button
+-                onClick={() => { setShowResetConfirm(true); setShowSettingsMenu(false); }}
+-                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-red-500 hover:bg-red-50 transition-colors"
++                key={id}
++                onClick={() => { setMapStyleMode(id); setShowStylePicker(false); }}
++                className={`flex w-full items-center gap-3 px-4 py-3 text-left transition-colors hover:bg-stone-50 ${mapStyleMode === id ? "bg-stone-50 font-semibold text-stone-900" : "text-stone-700"}`}
+               >
+-                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                  <path d="M2 4h12M5 4V2h6v2M6 7v5M10 7v5M3 4l1 9a1 1 0 0 0 1 1h6a1 1 0 0 0 1-1l1-9" />
+-                </svg>
+-                Reset project
++                <span className="text-lg">{icon}</span>
++                <div>
++                  <p className="text-sm leading-tight">{label}</p>
++                  <p className="text-[10px] text-stone-400 mt-0.5">{desc}</p>
++                </div>
++                {mapStyleMode === id && <span className="ml-auto text-indigo-500">✓</span>}
+               </button>
+-            </div>
++            ))}
++          </div>
++        )}
++      </div>
+ 
+-            {/* Feedback / Bug report */}
+-            <div className="py-1">
+-              <button
+-                onClick={() => { setShowChangelog(true); setShowSettingsMenu(false); }}
+-                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+-              >
+-                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                  <path d="M8 2a6 6 0 1 0 0 12A6 6 0 0 0 8 2zM8 6v4M8 5v.5" />
+-                </svg>
+-                What's new
+-              </button>
+-              <a
+-                href="/docs"
+-                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+-                onClick={() => setShowSettingsMenu(false)}
+-              >
+-                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                  <path d="M2 2h12v12H2zM2 6h12M6 6v8" />
+-                </svg>
+-                Docs
+-              </a>
+-              <a
+-                href="mailto:richardli0@outlook.com"
+-                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+-                onClick={() => setShowSettingsMenu(false)}
+-              >
+-                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                  <rect x="1" y="3" width="14" height="10" rx="1.5" /><path d="M1 4l7 5 7-5" />
+-                </svg>
+-                Contact us
+-              </a>
+-              <button
+-                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+-                onClick={() => { setShowFeedback(true); setShowSettingsMenu(false); }}
+-              >
+-                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                  <path d="M14 8c0 3.314-2.686 6-6 6a6.003 6.003 0 0 1-5.197-3L2 12l1.197-2.803A6 6 0 1 1 14 8z" />
+-                </svg>
+-                Give feedback
+-              </button>
+-              <a
+-                href="https://github.com/RahulAvarolli74"
+-                target="_blank"
+-                rel="noopener noreferrer"
+-                className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
+-                onClick={() => setShowSettingsMenu(false)}
+-              >
+-                <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 shrink-0" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round">
+-                  <circle cx="8" cy="8" r="6" /><path d="M8 5v3M8 10.5v.5" strokeWidth="1.8" />
+-                </svg>
+-                Report a bug
+-              </a>
++      {/* Draw toolbar */}
++      <div className="relative pointer-events-auto">
++        <div className="flex flex-row items-center gap-1 rounded-2xl bg-white dark:bg-stone-900 border border-stone-200 py-1 px-2 shadow-md">
++          {/* Normal (default/view — no active tool) */}
++          <div className="group relative">
++            <button
++              onClick={() => handleSetDrawMode("normal")}
++              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${drawMode === "normal" ? "bg-stone-100 text-stone-900" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
++                }`}
++            >
++              {/* Arrow cursor */}
++              <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5">
++                <path d="M4 1.5 L4 17 L8 13 L11 19 L13 18 L10 12 L16 12 Z" />
++              </svg>
++            </button>
++            <div className="pointer-events-none absolute bottom-full left-1/2 mb-2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++              Explore mode
++              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+             </div>
+           </div>
+-        )}
+-      </div>
+-
+-    </div>
+ 
++          <div className="mx-1 h-6 w-px bg-stone-200" />
+ 
+-    {/* Import confirmation modal */}
+-    {pendingImportFile && (
+-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+-        <div className="mx-6 w-full max-w-md rounded-2xl border border-[#D7D7D7] bg-white p-8 shadow-2xl">
+-          <div className="mb-4 flex items-start gap-3">
+-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-100">
+-              <svg viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5 text-amber-600">
+-                <path fillRule="evenodd" d="M8.485 2.495c.673-1.167 2.357-1.167 3.03 0l6.28 10.875c.673 1.167-.17 2.625-1.516 2.625H3.72c-1.347 0-2.189-1.458-1.515-2.625L8.485 2.495zM10 5a.75.75 0 01.75.75v3.5a.75.75 0 01-1.5 0v-3.5A.75.75 0 0110 5zm0 9a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
++          {/* Select neighbourhoods */}
++          <div className="group relative">
++            <button
++              onClick={() => handleSetDrawMode("select")}
++              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${drawMode === "select" ? "bg-indigo-50 text-indigo-600" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
++                }`}
++            >
++              {/* Cursor + dashed selection box — indicates click-to-select-region */}
++              <svg viewBox="0 0 20 20" fill="currentColor" className="h-4.5 w-4.5">
++                <path d="M2.5 1.5 L2.5 12.5 L5.5 9.5 L7.5 14 L9 13.3 L7 8.8 L11 8.8 Z" />
++                <rect x="11.5" y="11" width="7" height="7" rx="1" fill="none" stroke="currentColor" strokeWidth="1.3" strokeDasharray="2 1.2" />
+               </svg>
+-            </div>
+-            <div>
+-              <p className="text-sm font-semibold text-stone-800">Import {pendingImportFile.name}</p>
+-              <p className="mt-1 text-sm leading-relaxed text-stone-500">
+-                <span className="font-medium text-stone-700">Replace</span> removes all current lines first.{" "}
+-                <span className="font-medium text-stone-700">Merge</span> adds incoming routes alongside existing ones, overwriting any with the same ID.
+-              </p>
++            </button>
++            <div className="pointer-events-none absolute bottom-full left-1/2 mb-3 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++              Select neighbourhoods
++              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
+             </div>
+           </div>
+-          <div className="flex justify-end gap-2">
++
++          {/* Polygon boundary (temporarily hidden) */}
++          {/*
++          <div className="mx-1 h-6 w-px bg-stone-200" />
++
++          
++           <div className="group relative">
+             <button
+-              onClick={() => setPendingImportFile(null)}
+-              className="rounded-xl border border-[#D7D7D7] px-5 py-2 text-sm font-medium text-stone-600 hover:text-stone-800 transition-colors"
++              onClick={() => handleSetDrawMode("boundary")}
++              className={`flex h-9 w-9 items-center justify-center rounded-lg transition-all ${
++                drawMode === "boundary" ? "bg-indigo-50 text-indigo-600" : "text-stone-400 hover:bg-stone-50 hover:text-stone-700"
++              }`}
+             >
+-              Cancel
++              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" className="h-4 w-4">
++                <polygon points="10,2 17,6.5 14.5,16 5.5,16 3,6.5" strokeWidth="1.6" strokeLinejoin="round" strokeDasharray="2.5 1.5" />
++                <circle cx="10" cy="2" r="1.4" fill="currentColor" stroke="none" />
++                <circle cx="17" cy="6.5" r="1.4" fill="currentColor" stroke="none" />
++                <circle cx="14.5" cy="16" r="1.4" fill="currentColor" stroke="none" />
++                <circle cx="5.5" cy="16" r="1.4" fill="currentColor" stroke="none" />
++                <circle cx="3" cy="6.5" r="1.4" fill="currentColor" stroke="none" />
++              </svg>
+             </button>
++            <div className="pointer-events-none absolute bottom-full left-1/2 mb-3 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++              Draw boundary
++              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
++            </div>
++          </div> */}
++
++          {/* Undo / Redo */}
++          <div className="mx-1 h-6 w-px bg-stone-200" />
++          <div className="group relative">
+             <button
+-              onClick={() => confirmImport(pendingImportFile, true)}
+-              className="rounded-xl border border-[#D7D7D7] px-5 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50 transition-colors"
++              onClick={handleUndo}
++              disabled={!canUndo}
++              className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-stone-50 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
+             >
+-              Merge & import
++              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
++                <path d="M3 9a6 6 0 1 1 1.5 4" />
++                <polyline points="3 4 3 9 8 9" />
++              </svg>
+             </button>
++            <div className="pointer-events-none absolute bottom-full left-1/2 mb-3 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++              Undo <span className="opacity-60">⌘Z</span>
++              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
++            </div>
++          </div>
++          <div className="group relative">
+             <button
+-              onClick={() => confirmImport(pendingImportFile, false)}
+-              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
++              onClick={handleRedo}
++              disabled={!canRedo}
++              className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-stone-50 hover:text-stone-700 disabled:cursor-not-allowed disabled:opacity-30"
+             >
+-              Replace & import
++              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" className="h-4 w-4">
++                <path d="M17 9a6 6 0 1 0-1.5 4" />
++                <polyline points="17 4 17 9 12 9" />
++              </svg>
+             </button>
++            <div className="pointer-events-none absolute bottom-full left-1/2 mb-3 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++              Redo <span className="opacity-60">⌘⇧Z</span>
++              <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
++            </div>
+           </div>
++
++          {/* Clear button — visible when there's a drawn boundary or selected neighbourhoods */}
++          {hasSelection && (
++            <>
++              <div className="mx-1 h-6 w-px bg-stone-200" />
++              <div className="group relative">
++                <button
++                  onClick={handleClearAll}
++                  className="flex h-9 w-9 items-center justify-center rounded-lg text-stone-400 transition-all hover:bg-red-50 hover:text-red-500"
++                >
++                  <svg viewBox="0 0 20 20" fill="currentColor" className="h-4 w-4">
++                    <path fillRule="evenodd" d="M8.75 1A2.75 2.75 0 0 0 6 3.75v.443c-.795.077-1.584.176-2.365.298a.75.75 0 1 0 .23 1.482l.149-.022.841 10.518A2.75 2.75 0 0 0 7.596 19h4.807a2.75 2.75 0 0 0 2.742-2.53l.841-10.52.149.023a.75.75 0 0 0 .23-1.482A41.03 41.03 0 0 0 14 4.193v-.443A2.75 2.75 0 0 0 11.25 1h-2.5ZM10 4c.84 0 1.673.025 2.5.075V3.75c0-.69-.56-1.25-1.25-1.25h-2.5c-.69 0-1.25.56-1.25 1.25v.325C8.327 4.025 9.16 4 10 4ZM8.58 7.72a.75.75 0 0 0-1.5.06l.3 7.5a.75.75 0 1 0 1.5-.06l-.3-7.5Zm4.34.06a.75.75 0 1 0-1.5-.06l-.3 7.5a.75.75 0 1 0 1.5.06l.3-7.5Z" clipRule="evenodd" />
++                  </svg>
++                </button>
++                <div className="pointer-events-none absolute bottom-full left-1/2 mb-3 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++                  Clear selection
++                  <div className="absolute top-full left-1/2 -translate-x-1/2 border-4 border-transparent border-t-stone-800" />
++                </div>
++              </div>
++            </>
++          )}
+         </div>
+-      </div>
+-    )}
+ 
+-    {/* Import error modal */}
+-    {importError && (
+-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+-        <div className="mx-6 w-full max-w-md rounded-2xl border border-[#D7D7D7] bg-white p-8 shadow-2xl">
+-          <div className="mb-4 flex items-start gap-3">
+-            <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-red-100">
+-              <svg viewBox="0 0 20 20" fill="currentColor" className="h-5 w-5 text-red-600">
+-                <path fillRule="evenodd" d="M10 18a8 8 0 100-16 8 8 0 000 16zm-.75-10.5a.75.75 0 011.5 0v4a.75.75 0 01-1.5 0v-4zm.75 7a1 1 0 100-2 1 1 0 000 2z" clipRule="evenodd" />
+-              </svg>
+-            </div>
+-            <div>
+-              <p className="text-sm font-semibold text-stone-800">Import failed</p>
+-              <p className="mt-1 text-sm leading-relaxed text-stone-500">{importError}</p>
+-            </div>
+-          </div>
+-          <div className="flex justify-end">
++        {/* Drawing hint — shown while actively drawing a polygon */}
++        {drawMode === "boundary" && (
++          <div className="pointer-events-auto absolute top-0 left-full ml-2 flex h-13 items-center gap-3 whitespace-nowrap rounded-xl border border-stone-200 bg-white px-4 text-sm text-stone-500 shadow-sm">
++            <span>Double-click to finish</span>
++            <span className="h-4 w-px bg-stone-200" />
+             <button
+-              onClick={() => setImportError(null)}
+-              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
++              onClick={() => handleSetDrawMode("normal")}
++              className="font-medium text-stone-700 hover:text-red-500 transition-colors"
+             >
+-              Dismiss
++              Cancel
+             </button>
+           </div>
++        )}
++
++      </div>
++    </div>
++
++    {simState && (
++      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
++        <div className="pointer-events-auto flex items-center gap-2.5 rounded-xl border border-violet-200 bg-violet-50 px-4 py-2 text-sm text-violet-700 shadow-sm animate-pulse">
++          <span className="h-2 w-2 rounded-full bg-violet-500" />
++          <span className="font-semibold">{`${simState.hour === 0 ? "12" : simState.hour > 12 ? simState.hour - 12 : simState.hour}:00 ${simState.hour < 12 ? "AM" : "PM"}`}</span>
++          <span className="text-violet-400 text-xs">{simState.activeIds.length} routes active</span>
+         </div>
+       </div>
+     )}
+ 
+-    {/* GTFS Validation modal */}
+-    {/* GTFS validation — success toast (near export button) */}
+-    {validationResult?.result.valid && (
+-      <div className="pointer-events-auto absolute top-20 right-6 z-50 w-72 rounded-xl border border-[#D7D7D7] bg-white p-4 shadow-lg">
+-        <div className="flex items-start gap-3">
+-          <div className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-green-100">
+-            <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5 text-green-600" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+-              <polyline points="2.5,8.5 6,12 13.5,4" />
+-            </svg>
+-          </div>
+-          <div className="flex-1 min-w-0">
+-            <p className="text-sm font-semibold text-stone-800">
+-              {validationResult.context === "export" ? "Exported" : "Imported"} successfully
+-            </p>
+-            <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-xs text-stone-500">
+-              <span>{validationResult.result.stats.routes} routes</span>
+-              <span>{validationResult.result.stats.trips} trips</span>
+-              <span>{validationResult.result.stats.stops} stops</span>
+-              {validationResult.result.stats.shapes > 0 && (
+-                <span>{validationResult.result.stats.shapes} shape pts</span>
+-              )}
+-            </div>
+-          </div>
+-          <button
+-            onClick={() => setValidationResult(null)}
+-            className="ml-1 shrink-0 text-stone-400 hover:text-stone-700 transition-colors"
+-            aria-label="Dismiss"
+-          >
+-            <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="2" strokeLinecap="round">
+-              <line x1="4" y1="4" x2="12" y2="12" /><line x1="12" y1="4" x2="4" y2="12" />
+-            </svg>
+-          </button>
++    {(selectedNeighbourhoods.size > 0 || selectedStations.size > 0) && !addStationToLine && (
++      <div className="pointer-events-none absolute top-[85px] left-0 right-0 flex justify-center">
++        <div className="pointer-events-auto flex items-center rounded-xl border border-indigo-200 bg-indigo-50 dark:border-indigo-500 dark:bg-indigo-950 px-4 py-2.5 text-sm text-indigo-700 dark:text-indigo-200 shadow-sm">
++          {selectedNeighbourhoods.size} neighbourhood{selectedNeighbourhoods.size !== 1 ? "s" : ""}, {selectedStations.size} station{selectedStations.size !== 1 ? "s" : ""} selected
+         </div>
+       </div>
+     )}
+ 
+-    {/* GTFS validation — error/warning full modal */}
+-    {validationResult && !validationResult.result.valid && (
+-      <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
+-        <div className="mx-6 w-full max-w-lg rounded-2xl border border-[#D7D7D7] bg-white p-8 shadow-2xl">
+-          <div className="mb-5 flex items-start gap-3">
+-            <div className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-red-100">
+-              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4 text-red-600" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
+-                <circle cx="8" cy="8" r="6" />
+-                <line x1="8" y1="5" x2="8" y2="8.5" />
+-                <circle cx="8" cy="11" r="0.5" fill="currentColor" />
++    {/* Side panel — only one shown at a time to prevent overlap */}
++    <div
++      className={`pointer-events-none absolute right-6 bottom-6 flex items-stretch transition-all duration-300 ease-in-out ${selectedRoute || showGeneratedPanel ? "translate-x-0" : "translate-x-[calc(100%+2.25rem)]"
++        }`}
++      style={{ top: "80px" }}
++    >
++      {selectedRoute ? (
++        <RoutePanel
++          route={selectedRoute}
++          selectedStop={selectedStop}
++          stationPopulations={stationPopulations}
++          onDeleteStop={(name) => handleDeleteStop(name, selectedRoute.id)}
++          onDeleteLine={() => handleDeleteCustomLine(selectedRoute.id)}
++          onSnapToRoads={routes.some((r) => r.id === selectedRoute.id)
++            ? () => handleSnapToRoads(selectedRoute)
++            : undefined}
++          onAddPortal={routes.some((r) => r.id === selectedRoute.id)
++            ? () => { setAddPortalToLine(selectedRoute.id); addPortalToLineRef.current = selectedRoute.id; }
++            : undefined}
++          onClose={() => { setSelectedRoute(null); setSelectedStop(null); }}
++          allRoutes={routes}
++        />
++      ) : showGeneratedPanel ? (
++        <GeneratedRoutePanel
++          route={generatedRoute!}
++          disabledStops={disabledStops}
++          selectedStop={selectedGeneratedStop}
++          onToggleStop={handleToggleStop}
++          onSelectStop={setSelectedGeneratedStop}
++          onRename={(name: string) => setGeneratedRoute((r) => r ? { ...r, name } : r)}
++          onDelete={() => setGeneratedRoute(null)}
++          onClose={() => setGeneratedRoute(null)}
++        />
++      ) : null}
++    </div>
++
++    {/* Custom map controls — bottom right */}
++    <div
++      className="pointer-events-none absolute bottom-6 flex flex-col gap-1 transition-[right] duration-300 ease-in-out"
++      style={{ right: selectedRoute || showGeneratedPanel ? "354px" : "24px" }}
++    >
++      {/* Bird's eye toggle */}
++      <div className="group relative pointer-events-auto flex items-center justify-end">
++        <button
++          onClick={() => {
++            const map = mapRef.current;
++            if (!map) return;
++            const next = !isBirdsEye;
++            setIsBirdsEye(next);
++            map.easeTo({ pitch: next ? 0 : 40, bearing: next ? 0 : -10, duration: 600 });
++          }}
++          className={`flex h-12 w-12 items-center justify-center rounded-full shadow-md transition-all ${isBirdsEye ? "bg-stone-800 text-white" : "bg-white dark:bg-stone-900 border border-stone-200 text-stone-600 hover:bg-stone-50"}`}
++        >
++        <svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
++          <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
++          <circle cx="12" cy="12" r="3" />
++        </svg>
++        </button>
++        <div className="pointer-events-none absolute bottom-full mb-3 left-1/2 -translate-x-1/2 rounded-md bg-stone-800 px-2 py-1 text-xs whitespace-nowrap text-white opacity-0 transition-opacity group-hover:opacity-100">
++          Birds Eye View
++        </div>
++      </div>
++      {/* Zoom controls */}
++      <div className="pointer-events-auto flex flex-col overflow-hidden rounded-xl shadow">
++        <button
++          onClick={() => mapRef.current?.zoomIn()}
++          title="Zoom in"
++          className="flex h-[38px] w-[38px] items-center justify-center bg-white text-stone-600 text-lg font-light hover:bg-stone-50 border-b border-stone-200"
++        >+</button>
++        <button
++          onClick={() => mapRef.current?.zoomOut()}
++          title="Zoom out"
++          className="flex h-[38px] w-[38px] items-center justify-center bg-white text-stone-600 text-lg font-light hover:bg-stone-50"
++        >−</button>
++      </div>
++    </div>
++
++    {/* Generate Route / View Council — bottom centre */}
++    {(hasSelection || councilHasRun) && (
++      <div className="pointer-events-none absolute bottom-16 left-0 right-0 flex flex-col items-center gap-2">
++        {hasSelection && !councilOpen && (
++          <p className="text-[11px] text-stone-500 bg-white/80 rounded-full px-3 py-0.5 shadow-sm">Experimental feature</p>
++        )}
++        <div className="flex gap-3">
++          {hasSelection && !councilOpen && (
++            <button
++              onClick={() => void handleGenerateRoute()}
++              disabled={isGenerating}
++              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl bg-stone-900 px-8 text-base font-medium text-white shadow-lg transition-all hover:bg-stone-800"
++            >
++              <span className="text-xl">✦</span>
++              {isGenerating ? "Generating..." : "Generate Route"}
++            </button>
++          )}
++          {hasSelection && !councilOpen && (
++            <button
++              onClick={handleStartCouncil}
++              disabled={councilStreaming}
++              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-stone-300 bg-white px-6 text-base font-medium text-stone-700 shadow-lg transition-all hover:bg-stone-50 disabled:opacity-70"
++            >
++              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
++                <path d="M8 1.5l1.8 3.7 4.1.6-3 2.9.7 4.1L8 10.9 4.4 12.8l.7-4.1-3-2.9 4.1-.6L8 1.5z" />
+               </svg>
+-            </div>
+-            <div className="flex-1 min-w-0">
+-              <p className="text-base font-semibold text-stone-800">
+-                GTFS Validation — {validationResult.context === "export" ? "Export" : "Import"}
+-                {validationResult.context === "import" && " blocked"}
+-              </p>
+-              {/* Stats row */}
+-              <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-sm text-stone-500">
+-                <span>{validationResult.result.stats.routes} routes</span>
+-                <span>{validationResult.result.stats.trips} trips</span>
+-                <span>{validationResult.result.stats.stops} stops</span>
+-                <span>{validationResult.result.stats.stopTimes.toLocaleString()} stop-times</span>
+-                {validationResult.result.stats.shapes > 0 && (
+-                  <span>{validationResult.result.stats.shapes} shape pts</span>
+-                )}
+-              </div>
+-              {/* Issue counts */}
+-              <div className="mt-2 flex gap-3 text-sm">
+-                {(() => {
+-                  const errors = validationResult.result.issues.filter((i) => i.severity === "error").length;
+-                  const warnings = validationResult.result.issues.filter((i) => i.severity === "warning").length;
+-                  return (
+-                    <>
+-                      {errors > 0 && <span className="font-medium text-red-600">{errors} error{errors !== 1 ? "s" : ""}</span>}
+-                      {warnings > 0 && <span className="font-medium text-amber-600">{warnings} warning{warnings !== 1 ? "s" : ""}</span>}
+-                    </>
+-                  );
+-                })()}
+-              </div>
+-            </div>
+-          </div>
+-
+-          {/* Issue list */}
+-          {validationResult.result.issues.length > 0 && (
+-            <ul className="mb-5 max-h-56 overflow-y-auto space-y-1.5 rounded-xl bg-stone-50 p-3">
+-              {validationResult.result.issues.map((issue, i) => (
+-                <li key={i} className="flex items-start gap-2 text-sm">
+-                  <span className={`mt-px shrink-0 font-mono font-semibold ${issue.severity === "error" ? "text-red-500" : "text-amber-500"}`}>
+-                    {issue.code}
+-                  </span>
+-                  <span className="text-stone-600 leading-relaxed">{issue.message}</span>
+-                </li>
+-              ))}
+-            </ul>
++              {councilStreaming ? "Researching..." : "Deep Research"}
++            </button>
+           )}
+-
+-          <div className="flex justify-end">
++          {councilHasRun && !councilOpen && (
+             <button
+-              onClick={() => setValidationResult(null)}
+-              className="rounded-xl bg-stone-800 px-5 py-2 text-sm font-medium text-white hover:bg-stone-700 transition-colors"
++              onClick={handleViewCouncil}
++              className="pointer-events-auto flex h-13 items-center gap-3 rounded-xl border border-stone-300 bg-white px-6 text-base font-medium text-stone-700 shadow-lg transition-all hover:bg-stone-50"
+             >
+-              {validationResult.context === "import" ? "Cancel import" : "Dismiss"}
++              <svg viewBox="0 0 16 16" fill="none" className="h-4 w-4" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
++                <circle cx="8" cy="8" r="6.5" /><path d="M8 4.5V8l2.5 2" />
++              </svg>
++              View Council
+             </button>
+-          </div>
++          )}
+         </div>
+       </div>
+     )}
+ 
+-    {/* New line modal */}
+-    {showNewLineModal && (
+-      <NewLineModal
+-        onClose={() => setShowNewLineModal(false)}
+-        onConfirm={(name, color, type, shortName) => {
+-          const id = `custom-${customLineCounterRef.current++}`;
+-          const newRoute: Route = {
+-            id,
+-            name,
+-            shortName,
+-            color,
+-            textColor: "#ffffff",
+-            type,
+-            description: "Custom line",
+-            frequency: "—",
+-            stops: [],
+-          };
+-          setRoutes((prev) => [...prev, newRoute]);
+-          handleSetDrawMode("normal");
+-          setAddStationToLine(id);
+-          setShowNewLineModal(false);
++
++    {/* Station popup */}
++    {stationPopup && (
++      <StationPopup
++        popup={stationPopup}
++        allRoutes={routes}
++        stationPopulations={stationPopulations}
++        isDeletable={true}
++        connectedRoutes={
++          routes.filter((r) =>
++            r.id !== stationPopup.routeId &&
++            r.stops.some((s) => s.name === stationPopup.name)
++          )
++        }
++        onRemoveTransfer={(targetRouteId) => {
++          handleDeleteStop(stationPopup.name, targetRouteId);
++        }}
++        onClose={() => setStationPopup(null)}
++        onDelete={() => { handleDeleteStop(stationPopup.name, stationPopup.routeId); setStationPopup(null); }}
++        onAddTransfer={(targetRouteId) => {
++          const { name, coords } = stationPopup;
++          // Add this station to the target route's stops (terminus-aware)
++          snapshotHistory();
++          setRoutes((prev) => prev.map((r) => {
++            if (r.id !== targetRouteId) return r;
++            // Skip if already present
++            if (r.stops.some((s) => s.name === name)) return r;
++            const newStop = { name, coords };
++            if (r.stops.length === 0) return { ...r, stops: [newStop] };
++            const first = r.stops[0]!;
++            const last = r.stops[r.stops.length - 1]!;
++            const dFirst = haversineKm(coords, first.coords);
++            const dLast = haversineKm(coords, last.coords);
++            const roadSnapped = r.type === "bus";
++            const newStops = dFirst < dLast ? [newStop, ...r.stops] : [...r.stops, newStop];
++            return { ...r, stops: newStops, shape: roadSnapped ? r.shape : undefined };
++          }));
++          setStationPopup(null);
+         }}
+       />
+     )}
+-  </div>
+-);
+-}
++
++
++    {/* Chat panel — bottom right, above zoom controls */}
++    <ChatPanel
++      open={councilOpen}
++      onClose={() => setCouncilOpen(false)}
++      startNew={councilStartNew}
++      neighbourhoodNames={
++        [...selectedNeighbourhoods].map(
++          (code) => neighbourhoodsGeoJSONRef.current?.features.find(
++            (f) => f.properties?.AREA_SHORT_CODE === code
++          )?.properties?.AREA_NAME ?? code
++        )
++      }
++      stationNames={[...selectedStations].map((s) => s.split("::")[0]!)}
++      existingLineStops={routes.flatMap((r) =>
++        r.stops.map((s) => ({ name: s.name, coords: s.coords, route: r.name }))
++      )}
++      routePanelOpen={generatedRoute !== null}
++      onRoutePreview={(routes) => {
++        if (!routes) {
++          setCouncilPreview(null);
++          return;
++        }
++        const anchor = getCurrentPlanningAnchor();
++        const normalized = routes
++          .map((r) => {
++            const base = normalizeParsedRoute(r, anchor);
++            const covered = enforceSelectionCoverage(base.stops);
++            const pruned = pruneOffTargetStops(covered);
++            const coveredAgain = enforceSelectionCoverage(pruned);
++            const ordered = optimizeStopSequence(coveredAgain);
++            return { ...base, stops: ordered };
++          })
++          .filter((r) => r.stops.length >= 2);
++        setCouncilPreview(normalized.length > 0 ? normalized : null);
++      }}
++      onStreamingChange={setCouncilStreaming}
++      onToolCall={(evt) => onToolCallRef.current(evt)}
++      onAddRoute={(parsed: ParsedRoute) => {
++        const anchor = getCurrentPlanningAnchor();
++        const normalized = normalizeParsedRoute(parsed, anchor);
++        const covered = { ...normalized, stops: enforceSelectionCoverage(normalized.stops) };
++        if (covered.stops.length < 2) return;
++        const id = `custom-${customLineCounterRef.current++}`;
++        const pruned = pruneOffTargetStops(covered.stops);
++        const optimized = optimizeStopsForCostAndDemand(pruned);
++        const coveredAgain = enforceSelectionCoverage(optimized);
++        const stops = optimizeStopSequence(coveredAgain);
++        let totalKm = 0;
++        for (let i = 1; i < stops.length; i++) {
++          totalKm += haversineKm(stops[i - 1]!.coords, stops[i]!.coords);
++        }
++        const costModel = estimateCostModel(covered.type, totalKm, stops.length);
++        const costStr = formatInrCrores(costModel.totalCrores);
++        const buildYears = covered.type === "subway" ? Math.ceil(totalKm * 1.2 + 3) : covered.type === "lrt" ? Math.ceil(totalKm * 0.6 + 2) : Math.ceil(totalKm * 0.1 + 1);
++        const prRaw = parsed.prScore ?? 20;
++        const prNorm = Math.round((prRaw / 40) * 10);
++        const approvalChance = Math.max(15, Math.min(92, 85 - prRaw * 1.5));
++        const minutesSaved = Math.round(totalKm * (covered.type === "subway" ? 3.5 : 2));
++        const estimatedDailyRidership = Math.max(12_000, stops.length * (covered.type === "subway" ? 9_000 : covered.type === "lrt" ? 6_000 : 3_000));
++        const annualSavingsRupees = Math.round(Math.max(5, minutesSaved) * estimatedDailyRidership * 365 * 1.5);
++        const dollarsSaved = formatInrAnnual(annualSavingsRupees);
++        const newCustomLine: Route = {
++          id,
++          name: covered.name,
++          shortName: covered.name.slice(0, 2).toUpperCase(),
++          color: covered.color,
++          textColor: "#ffffff",
++          type: covered.type,
++          description: `${costStr} · ${buildYears}yr build · Approval ${Math.round(approvalChance)}% · PR ${prNorm}/10`,
++          frequency: `−${minutesSaved}min commute`,
++          stops,
++        };
++        setRoutes((prev) => [...prev, newCustomLine]);
++        // Also set generatedRoute for the stats panel
++        setGeneratedRoute({
++          id,
++          name: covered.name,
++          shortName: covered.name.slice(0, 2).toUpperCase(),
++          textColor: "#ffffff",
++          description: `${costStr} · ${buildYears}yr build`,
++          frequency: `−${minutesSaved}min commute`,
++          color: covered.color,
++          type: covered.type,
++          stops,
++          stats: {
++            cost: costStr,
++            timeline: `${buildYears} yrs`,
++            costedTimeline: `${Math.ceil(buildYears * 1.3)} yrs w/ contingency`,
++            minutesSaved,
++            dollarsSaved,
++            percentageChance: Math.round(approvalChance),
++            prNightmareScore: prNorm,
++          },
++        });
++        setCouncilHasRun(true);
++      }}
++    />
++
++    
