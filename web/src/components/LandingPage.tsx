@@ -273,6 +273,7 @@ export default function LandingPage() {
             style={{ ...fadeUp("0.35s"), opacity: 0.9, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}
           >
             Start Mapping
+            
             <span style={{color: "white", fontWeight: 700}}>→</span>
           </Link>
         </div>
