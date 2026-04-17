@@ -132,10 +132,13 @@ function Globe() {
   const groupRef = useRef<THREE.Group>(null);
   const R = 6;
 
-  const overlayTexture = useLoader(THREE.TextureLoader, "/homepageoverlay.jpg");
-  overlayTexture.wrapS = THREE.RepeatWrapping;
-  overlayTexture.wrapT = THREE.RepeatWrapping;
-  overlayTexture.repeat.set(2, 1);
+  const [earthDayTexture, earthBumpTexture] = useLoader(
+    THREE.TextureLoader,
+    ["/textures/earth-day.jpg", "/textures/earth-bump.jpg"],
+  ) as [THREE.Texture, THREE.Texture];
+
+  earthDayTexture.colorSpace = THREE.SRGBColorSpace;
+  earthDayTexture.anisotropy = 8;
 
   useFrame(({ clock }) => {
     if (groupRef.current) {
@@ -147,7 +150,14 @@ function Globe() {
     <group ref={groupRef} position={[0, -7.0, 0]}>
       <mesh>
         <sphereGeometry args={[R, 96, 96]} />
-        <meshBasicMaterial map={overlayTexture} />
+        <meshStandardMaterial
+          map={earthDayTexture}
+          bumpMap={earthBumpTexture}
+          bumpScale={0.07}
+          roughness={0.72}
+          metalness={0}
+          color="#ffffff"
+        />
       </mesh>
       {/* Transit lines are children of the globe → rotate with it → sit on surface */}
       <GreatCircleOrbit color="#d03527" normal={[0, 0, 1]}         speed={0.38} phases={[0, Math.PI * 2 / 3, Math.PI * 4 / 3]}                          r={6.01} />
@@ -163,9 +173,9 @@ function Globe() {
 function Scene() {
   return (
     <>
-      <ambientLight intensity={0.2} />
-      <directionalLight position={[8, 4, 5]} intensity={3.5} color="#ffffff" />
-      <directionalLight position={[-6, -2, -4]} intensity={0.1} color="#d0d8e8" />
+      <ambientLight intensity={0.34} color="#dbe7f8" />
+      <directionalLight position={[10, 4, 6]} intensity={2.9} color="#ffffff" />
+      <directionalLight position={[-8, -3, -5]} intensity={0.28} color="#9fc6ff" />
       <Globe />
     </>
   );
@@ -176,6 +186,19 @@ export default function LandingPage() {
   const router = useRouter();
   const [ready, setReady] = useState(false);
   const [visible, setVisible] = useState(false);
+  const stars = useMemo(
+    () =>
+      Array.from({ length: 170 }, (_, i) => ({
+        id: i,
+        top: `${Math.random() * 100}%`,
+        left: `${Math.random() * 100}%`,
+        size: Math.random() > 0.8 ? 2 : 1,
+        opacity: 0.65 + Math.random() * 0.35,
+        duration: 0.9 + Math.random() * 2.1,
+        delay: Math.random() * 2.5,
+      })),
+    [],
+  );
 
   useEffect(() => {
   console.log("Setting ready")
@@ -198,18 +221,34 @@ export default function LandingPage() {
   });
 
   return (
-    <main className="relative min-h-screen overflow-hidden bg-white font-sans">
+    <main className="relative min-h-screen overflow-hidden bg-black font-sans">
 
-      {/* Background overlay image */}
+      {/* Space backdrop */}
       <div
         className="absolute inset-0 z-0"
         style={{
-          backgroundImage: "url('/homepageoverlay.jpg')",
-          backgroundSize: "cover",
-          backgroundPosition: "center",
-          opacity: 0.3,
+          background: "radial-gradient(circle at 18% 12%, rgba(49, 93, 184, 0.14), transparent 30%), radial-gradient(circle at 82% 24%, rgba(38, 78, 160, 0.12), transparent 34%), radial-gradient(circle at 50% 95%, rgba(20, 38, 84, 0.22), transparent 45%), #000000",
         }}
       />
+      <div
+        id="stars"
+        className="pointer-events-none absolute inset-0 z-1"
+      >
+        {stars.map((star) => (
+          <figure
+            key={star.id}
+            className="star"
+            style={{
+              top: star.top,
+              left: star.left,
+              width: `${star.size}px`,
+              height: `${star.size}px`,
+              opacity: star.opacity,
+              animation: `twinkle ${star.duration}s ease-in-out ${star.delay}s infinite alternate`,
+            }}
+          />
+        ))}
+      </div>
 
       {/* 3D globe canvas — full screen, behind everything */}
       {ready && (
@@ -246,22 +285,26 @@ export default function LandingPage() {
 
           {/* Title */}
           <h1
-            className="mb-3 select-none text-center leading-none text-stone-800"
+            className="mb-3 select-none text-center leading-none text-white"
             style={{
-              fontFamily: '"Google Sans Display", "Google Sans", sans-serif',
-              fontWeight: 700,
-              fontSize: "clamp(3.5rem, 10vw, 8rem)",
-              letterSpacing: "-0.04em",
-              lineHeight: "0.9",
-              filter: "url(#round-text)",
+              fontFamily: '"Iowan Old Style", "Palatino Linotype", Palatino, "URW Palladio L", serif',
+              fontWeight: 500,
+              fontSize: "clamp(2.5rem, 6.2vw, 5.3rem)",
+              letterSpacing: "-0.015em",
+              lineHeight: "1.02",
               ...fadeUp("0.2s"),
             }}
           >
-            Transit Planner
+            RouteIQ
           </h1>
           <p
-            className="mb-6 select-none text-center font-normal text-stone-500"
-            style={{ fontSize: "clamp(1.7rem, 4vw, 2.6rem)", ...fadeUp("0.28s") }}
+            className="mb-6 select-none text-center font-normal text-white/85"
+            style={{
+              fontFamily: '"Iowan Old Style", "Palatino Linotype", Palatino, "URW Palladio L", serif',
+              fontWeight: 300,
+              fontSize: "clamp(0.75rem, 1.25vw, 1rem)",
+              ...fadeUp("0.28s"),
+            }}
           >
             Plan at scale. Visualize city data in seconds.
           </p>
@@ -269,15 +312,34 @@ export default function LandingPage() {
           {/* CTA button — matches map's "Generate Route" style */}
           <Link
             href="/map"
-            className="mt-6 flex h-[72px] items-center gap-3 rounded-xl border border-stone-900 bg-stone-900 px-7 text-xl font-normal text-white shadow-sm transition-all hover:bg-stone-800"
+            className="mt-6 flex h-18 items-center gap-3 rounded-xl border border-white/80 bg-black/35 px-7 text-xl font-normal text-white shadow-sm transition-all hover:bg-white/10"
             style={{ ...fadeUp("0.35s"), opacity: 0.9, backdropFilter: "blur(12px)", WebkitBackdropFilter: "blur(12px)" }}
           >
             Start Mapping
-            
             <span style={{color: "white", fontWeight: 700}}>→</span>
           </Link>
         </div>
       </div>
+
+      <style jsx>{`
+        .star {
+          position: absolute;
+          border-radius: 2px;
+          background-color: #fff;
+          box-shadow: 0 0 1px 1px rgba(255, 255, 255, 0.45);
+          transform: translateZ(0);
+          will-change: opacity;
+        }
+
+        @keyframes twinkle {
+          0% {
+            opacity: 0.2;
+          }
+          100% {
+            opacity: 1;
+          }
+        }
+      `}</style>
     </main>
   );
 }
