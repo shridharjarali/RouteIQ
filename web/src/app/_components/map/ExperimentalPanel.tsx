@@ -306,7 +306,6 @@ function openReportTab(route: Route, allRoutes: Route[]): void {
     <div class="score-row"><div class="score-label">Frequency</div><div class="score-track"><div class="score-fill" style="width:${score.frequency}%;background:#0ea5e9"></div></div><div class="score-num">${score.frequency}</div></div>
     <div class="score-row"><div class="score-label">Coverage</div><div class="score-track"><div class="score-fill" style="width:${score.coverage}%;background:#10b981"></div></div><div class="score-num">${score.coverage}</div></div>
     <div class="score-row"><div class="score-label">Connectivity</div><div class="score-track"><div class="score-fill" style="width:${score.connectivity}%;background:#8b5cf6"></div></div><div class="score-num">${score.connectivity}</div></div>
-    <div class="score-row"><div class="score-label">Efficiency</div><div class="score-track"><div class="score-fill" style="width:${score.efficiency}%;background:#f59e0b"></div></div><div class="score-num">${score.efficiency}</div></div>
     <div style="margin-top:4px;padding-top:16px;border-top:1px solid #f1f5f9">
       <div class="score-row"><div class="score-label" style="font-weight:700;color:#0f172a">Overall</div><div class="score-track"><div class="score-fill" style="width:${score.overall}%;background:${gc}"></div></div><div class="score-num" style="color:${gc}">${score.overall}</div></div>
     </div>
@@ -843,7 +842,6 @@ export function ExperimentalPanel({
                           { key: "frequency", label: "Frequency", score: scoreCard.frequency, hint: `${Math.round(parseHeadway(selectedRoute.frequency, selectedRoute.servicePattern))} min` },
                           { key: "coverage", label: "Coverage", score: scoreCard.coverage, hint: `${selectedRoute.stops.length} stops` },
                           { key: "connectivity", label: "Connectivity", score: scoreCard.connectivity, hint: "cross-route transfers" },
-                          { key: "efficiency", label: "Efficiency", score: scoreCard.efficiency, hint: "alignment ratio" },
                         ] as const).map(({ key, label, score, hint }) => (
                           <div key={key}>
                             <div className="flex justify-between items-baseline mb-0.5">
