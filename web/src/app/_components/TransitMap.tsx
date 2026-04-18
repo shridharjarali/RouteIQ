@@ -1082,6 +1082,7 @@ export function TransitMap() {
   const neighbourhoodsGeoJSONRef = useRef<GeoJSON.FeatureCollection | null>(null);
   const didDragStopRef = useRef(false); // suppresses click after a drag
   const stationPopupRef = useRef<typeof stationPopup>(null);
+  const hoverNamePopupRef = useRef<mapboxgl.Popup | null>(null);
   const shimmerRafRef = useRef<number | null>(null);
   const toolAnimRafsRef = useRef<Map<string, number>>(new Map());
   const toolAnimTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -2541,6 +2542,29 @@ useEffect(() => {
     preserveDrawingBuffer: true,
   });
 
+  const ensureHoverNamePopup = () => {
+    if (!hoverNamePopupRef.current) {
+      hoverNamePopupRef.current = new mapboxgl.Popup({
+        closeButton: false,
+        closeOnClick: false,
+        closeOnMove: false,
+        offset: 10,
+        className: "map-hover-name-popup",
+      });
+    }
+    return hoverNamePopupRef.current;
+  };
+
+  const showHoverName = (lngLat: mapboxgl.LngLatLike, name: string) => {
+    const label = name.trim();
+    if (!label) return;
+    ensureHoverNamePopup().setLngLat(lngLat).setText(label).addTo(map);
+  };
+
+  const hideHoverName = () => {
+    hoverNamePopupRef.current?.remove();
+  };
+
   mapRef.current = map;
 
   const draw = new MapboxDraw({
@@ -2639,6 +2663,8 @@ useEffect(() => {
     let hoveredNeighbourhoodId: string | null = null;
 
     map.on("mousemove", "neighbourhood-fill", (e) => {
+      const wardName = e.features?.[0]?.properties?.AREA_NAME as string | undefined;
+      if (wardName) showHoverName(e.lngLat, wardName);
       if (drawModeRef.current !== "select") {
         map.getCanvas().style.cursor = "";
         if (hoveredNeighbourhoodId) {
@@ -2669,6 +2695,7 @@ useEffect(() => {
 
     map.on("mouseleave", "neighbourhood-fill", () => {
       map.getCanvas().style.cursor = "";
+      hideHoverName();
       if (hoveredNeighbourhoodId) {
         try {
           map.setFeatureState(
@@ -2944,7 +2971,14 @@ useEffect(() => {
     });
 
     map.on("mouseenter", "bus-stops-dot", () => { map.getCanvas().style.cursor = "pointer"; });
-    map.on("mouseleave", "bus-stops-dot", () => { map.getCanvas().style.cursor = ""; });
+    map.on("mousemove", "bus-stops-dot", (e) => {
+      const name = e.features?.[0]?.properties?.name as string | undefined;
+      if (name) showHoverName(e.lngLat, name);
+    });
+    map.on("mouseleave", "bus-stops-dot", () => {
+      map.getCanvas().style.cursor = "";
+      hideHoverName();
+    });
 
     map.on("click", "bus-line-layer", (e) => {
       const routeId = e.features?.[0]?.properties?.routeId as string | undefined;
@@ -3141,6 +3175,8 @@ useEffect(() => {
 
   return () => {
     document.removeEventListener("keydown", onKeyDown);
+    hoverNamePopupRef.current?.remove();
+    hoverNamePopupRef.current = null;
     map.remove();
     mapRef.current = null;
   };
@@ -3655,6 +3691,25 @@ useEffect(() => {
   const map = mapRef.current;
   if (!map || !mapLoaded) return;
 
+  const showHoverName = (lngLat: mapboxgl.LngLatLike, name: string) => {
+    const label = name.trim();
+    if (!label) return;
+    if (!hoverNamePopupRef.current) {
+      hoverNamePopupRef.current = new mapboxgl.Popup({
+        closeButton: false,
+        closeOnClick: false,
+        closeOnMove: false,
+        offset: 10,
+        className: "map-hover-name-popup",
+      });
+    }
+    hoverNamePopupRef.current.setLngLat(lngLat).setText(label).addTo(map);
+  };
+
+  const hideHoverName = () => {
+    hoverNamePopupRef.current?.remove();
+  };
+
   for (const id of ["generated-route-glow", "generated-route-outline", "generated-route-line", "generated-stops-dot"]) {
     if (map.getLayer(id)) map.removeLayer(id);
   }
@@ -3751,7 +3806,14 @@ useEffect(() => {
   });
 
   map.on("mouseenter", "generated-stops-dot", () => { map.getCanvas().style.cursor = "pointer"; });
-  map.on("mouseleave", "generated-stops-dot", () => { map.getCanvas().style.cursor = ""; });
+  map.on("mousemove", "generated-stops-dot", (e) => {
+    const name = e.features?.[0]?.properties?.name as string | undefined;
+    if (name) showHoverName(e.lngLat, name);
+  });
+  map.on("mouseleave", "generated-stops-dot", () => {
+    map.getCanvas().style.cursor = "";
+    hideHoverName();
+  });
 
   map.on("mouseenter", "generated-route-line", () => {
     map.getCanvas().style.cursor = "pointer";
@@ -3956,6 +4018,26 @@ useEffect(() => {
 useEffect(() => {
   const map = mapRef.current;
   if (!map || !mapLoaded) return;
+
+  const showHoverName = (lngLat: mapboxgl.LngLatLike, name: string) => {
+    const label = name.trim();
+    if (!label) return;
+    if (!hoverNamePopupRef.current) {
+      hoverNamePopupRef.current = new mapboxgl.Popup({
+        closeButton: false,
+        closeOnClick: false,
+        closeOnMove: false,
+        offset: 10,
+        className: "map-hover-name-popup",
+      });
+    }
+    hoverNamePopupRef.current.setLngLat(lngLat).setText(label).addTo(map);
+  };
+
+  const hideHoverName = () => {
+    hoverNamePopupRef.current?.remove();
+  };
+
   routes.forEach((route, routeIdx) => {
     if (map.getSource(`route-${route.id}`)) return; // already added
     map.addSource(`route-${route.id}`, { type: "geojson", lineMetrics: true, data: route.stops.length >= 2 ? routeToGeoJSON(route) : routeToGeoJSON(route) });
@@ -3997,7 +4079,14 @@ useEffect(() => {
       setSelectedStop(name);
     });
     map.on("mouseenter", `stops-dot-${route.id}`, () => { map.getCanvas().style.cursor = "pointer"; });
-    map.on("mouseleave", `stops-dot-${route.id}`, () => { map.getCanvas().style.cursor = ""; });
+    map.on("mousemove", `stops-dot-${route.id}`, (e) => {
+      const name = e.features?.[0]?.properties?.name as string | undefined;
+      if (name) showHoverName(e.lngLat, name);
+    });
+    map.on("mouseleave", `stops-dot-${route.id}`, () => {
+      map.getCanvas().style.cursor = "";
+      hideHoverName();
+    });
   });
 }, [routes, mapLoaded]);
 
