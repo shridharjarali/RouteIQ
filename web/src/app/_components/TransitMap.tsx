@@ -1051,12 +1051,15 @@ export function TransitMap() {
 
   // ── Lines panel: collapsible sections + per-route visibility + timetable expand
   const [collapsedSections, setCollapsedSections] = useState<Record<string, boolean>>({ bus: true });
-  const [hiddenRoutes, setHiddenRoutes] = useState<Set<string>>(new Set());
+  const [hiddenRoutes, setHiddenRoutes] = useState<Set<string>>(
+    () => new Set(BUS_ROUTES.map((r) => r.id)),
+  );
 
 
   // Tracks the previous hiddenRoutes snapshot so the visibility effect only
   // calls setLayoutProperty for routes whose state actually changed.
   const prevHiddenRef = useRef<Set<string>>(new Set());
+  const busDefaultsAppliedRef = useRef(false);
 
   // Refs for use inside map event callbacks (avoid stale closure)
   const pickingIsochroneOriginRef = useRef(false);
@@ -1139,6 +1142,20 @@ export function TransitMap() {
   useEffect(() => {
     activeBusRoutesRef.current = activeBusRoutes;
   }, [activeBusRoutes]);
+
+  // Keep bus routes disabled by default once the active dataset is known
+  // (archive is loaded asynchronously and uses different route IDs).
+  useEffect(() => {
+    if (busDefaultsAppliedRef.current) return;
+    if (busDataMode === "archive" && archiveBusRoutes.length === 0) return;
+
+    setHiddenRoutes((prev) => {
+      const next = new Set(prev);
+      activeBusRoutes.forEach((route) => next.add(route.id));
+      return next;
+    });
+    busDefaultsAppliedRef.current = true;
+  }, [activeBusRoutes, busDataMode, archiveBusRoutes.length]);
 
   useEffect(() => {
     routesRef.current = routes;
@@ -2409,7 +2426,7 @@ useEffect(() => {
   }
 
   setUseImportedMetro(true);
-  setHiddenRoutes(new Set());
+  setHiddenRoutes(new Set(activeBusRoutesRef.current.map((r) => r.id)));
   setSelectedRoute(null);
   setSelectedStop(null);
   routesRef.current = importedRoutes;
