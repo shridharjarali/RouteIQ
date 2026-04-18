@@ -598,8 +598,10 @@ export function ChatPanel({
   const [view, setView] = useState<"live" | "history" | { sessionId: string }>("live");
 
   const [panelSize, setPanelSize] = useState({ width: 620, height: 780 });
+  const [panelPosition, setPanelPosition] = useState<{ left: number; top: number } | null>(null);
 
   const hasStarted = useRef(false);
+  const panelRef = useRef<HTMLDivElement>(null);
   const agentStatesRef = useRef<Record<string, AgentState>>({});
   const statusRef = useRef<string[]>([]);
   const proposedRoutesRef = useRef<ProposedRoute[]>([]);
@@ -614,14 +616,43 @@ export function ChatPanel({
     const startW = panelSize.width;
     const startH = panelSize.height;
     const onMove = (ev: MouseEvent) => {
-      const newW = Math.max(400, Math.min(900, startW - (ev.clientX - startX)));
-      const newH = Math.max(320, Math.min(window.innerHeight - 80, startH - (ev.clientY - startY)));
+      const newW = Math.max(400, Math.min(900, startW + (ev.clientX - startX)));
+      const newH = Math.max(320, Math.min(window.innerHeight - 80, startH + (ev.clientY - startY)));
       setPanelSize({ width: newW, height: newH });
     };
     const onUp = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
     };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  const startDrag = (e: React.MouseEvent) => {
+    e.preventDefault();
+    const panel = panelRef.current;
+    if (!panel) return;
+    const rect = panel.getBoundingClientRect();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const startLeft = rect.left;
+    const startTop = rect.top;
+
+    const onMove = (ev: MouseEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      const maxLeft = Math.max(8, window.innerWidth - panelSize.width - 8);
+      const maxTop = Math.max(8, window.innerHeight - panelSize.height - 8);
+      const nextLeft = Math.max(8, Math.min(maxLeft, startLeft + dx));
+      const nextTop = Math.max(8, Math.min(maxTop, startTop + dy));
+      setPanelPosition({ left: nextLeft, top: nextTop });
+    };
+
+    const onUp = () => {
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };
@@ -846,12 +877,22 @@ export function ChatPanel({
   const commission = agentStates["Planning Commission"];
   const activeAgent = Object.values(agentStates).find((a) => !a.done)?.agent;
   const rightOffset = routePanelOpen ? "376px" : "56px";
+  const panelStyle: React.CSSProperties = {
+    ...PANEL_STYLE,
+    width: panelSize.width,
+    height: panelSize.height,
+    maxHeight: "calc(100vh - 44px)",
+    transition: panelPosition ? undefined : "right 0.3s ease",
+    ...(panelPosition
+      ? { left: panelPosition.left, top: panelPosition.top }
+      : { bottom: "22px", right: `calc(${rightOffset} + 30px)` }),
+  };
 
   // ── History list ─────────────────────────────────────────────────────────────
   const resizeHandle = (
     <div
       onMouseDown={startResize}
-      className="absolute top-0 left-0 w-4 h-4 cursor-nw-resize z-10 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity"
+      className="absolute bottom-0 right-0 w-5 h-5 cursor-se-resize z-10 flex items-center justify-center opacity-0 hover:opacity-100 transition-opacity"
       title="Drag to resize"
     >
       <svg viewBox="0 0 8 8" className="w-2.5 h-2.5 text-stone-400" fill="currentColor">
@@ -860,11 +901,28 @@ export function ChatPanel({
     </div>
   );
 
+  const dragHandle = (
+    <button
+      onMouseDown={startDrag}
+      className="absolute left-1/2 top-2 z-20 flex -translate-x-1/2 items-center gap-1.5 rounded-md bg-white/90 px-1.5 py-1 text-stone-400 shadow-sm hover:bg-stone-100 hover:text-stone-600"
+      title="Drag window"
+      aria-label="Drag window"
+      type="button"
+    >
+      <svg viewBox="0 0 10 10" className="h-2.5 w-2.5" fill="currentColor" aria-hidden="true">
+        <circle cx="2" cy="2" r="1" /><circle cx="5" cy="2" r="1" /><circle cx="8" cy="2" r="1" />
+        <circle cx="2" cy="5" r="1" /><circle cx="5" cy="5" r="1" /><circle cx="8" cy="5" r="1" />
+        <circle cx="2" cy="8" r="1" /><circle cx="5" cy="8" r="1" /><circle cx="8" cy="8" r="1" />
+      </svg>
+      <span className="text-[10px] font-medium uppercase tracking-wide">Move</span>
+    </button>
+  );
+
   if (view === "history") {
     return (
-      <div className="pointer-events-auto absolute flex flex-col overflow-hidden rounded-2xl shadow-xl"
-        style={{ ...PANEL_STYLE, width: panelSize.width, height: panelSize.height, maxHeight: "calc(100vh - 44px)", bottom: "22px", right: `calc(${rightOffset} + 30px)`, transition: "right 0.3s ease" }}>
+      <div ref={panelRef} className="pointer-events-auto absolute flex flex-col overflow-hidden rounded-2xl shadow-xl" style={panelStyle}>
         {resizeHandle}
+        {dragHandle}
         <div className="flex items-center gap-2 border-b border-stone-200/40 px-4 py-3">
           <button onClick={() => setView("live")} className="text-stone-400 hover:text-stone-700">
             <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3L5 8l5 5"/></svg>
@@ -905,9 +963,9 @@ export function ChatPanel({
     const session = sessions.find((s) => s.id === view.sessionId);
     if (!session) { setView("live"); return null; }
     return (
-      <div className="pointer-events-auto absolute flex flex-col overflow-hidden rounded-2xl shadow-xl"
-        style={{ ...PANEL_STYLE, width: panelSize.width, height: panelSize.height, maxHeight: "calc(100vh - 44px)", bottom: "22px", right: `calc(${rightOffset} + 30px)`, transition: "right 0.3s ease" }}>
+      <div ref={panelRef} className="pointer-events-auto absolute flex flex-col overflow-hidden rounded-2xl shadow-xl" style={panelStyle}>
         {resizeHandle}
+        {dragHandle}
         <div className="flex items-center gap-2 border-b border-stone-200/40 px-4 py-3">
           <button onClick={() => setView("history")} className="text-stone-400 hover:text-stone-700">
             <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3L5 8l5 5"/></svg>
@@ -940,9 +998,9 @@ export function ChatPanel({
 
   // ── Live view ─────────────────────────────────────────────────────────────────
   return (
-    <div className="pointer-events-auto absolute flex flex-col overflow-hidden rounded-2xl shadow-xl"
-      style={{ ...PANEL_STYLE, width: panelSize.width, height: panelSize.height, maxHeight: "calc(100vh - 44px)", bottom: "22px", right: `calc(${rightOffset} + 30px)`, transition: "right 0.3s ease" }}>
+    <div ref={panelRef} className="pointer-events-auto absolute flex flex-col overflow-hidden rounded-2xl shadow-xl" style={panelStyle}>
       {resizeHandle}
+      {dragHandle}
       {/* Header */}
       <div className="flex items-center justify-between border-b border-stone-200/40 px-4 py-3 shrink-0">
         <div>
