@@ -1,0 +1,199 @@
+ward_no,ward_name,hospital_count,clinic_count,school_count,college_count,university_count,industrial_area_count,it_office_count,total_entity_count,malls
+1,Kempegowda Ward,15,13,6,23,1,5,0,63,0
+2,Chowdeswari Ward,2,1,2,0,0,8,0,13,0
+3,Someshwara Ward,11,17,5,4,0,9,1,47,0
+4,Atturu Layout,4,4,9,2,0,2,0,21,0
+5,Yelahanka Satellite Town,11,8,14,10,0,4,0,49,2
+6,Kogilu,13,9,17,8,1,9,0,58,1
+7,Thanisandra,2,0,5,2,0,3,0,12,0
+8,Jakkuru,3,4,12,2,1,3,2,27,0
+9,Amrutahalli,7,18,9,0,0,3,0,37,0
+10,Kempapura,5,12,11,3,0,5,0,37,1
+11,Byatarayanapura,3,8,5,6,1,2,0,26,1
+12,Kodigehalli,0,0,3,0,0,1,1,5,0
+13,Dodda Bommasandra,1,0,8,3,0,8,0,20,0
+14,Vidyaranyapura,3,17,8,0,0,2,0,30,0
+15,Kuvempunagar,3,6,6,0,0,1,0,16,0
+16,Kammagondanahalli,2,1,2,1,0,1,0,7,0
+17,Shettihalli,4,4,3,3,0,0,0,14,0
+18,Bagalakunte,0,0,2,1,0,2,0,5,0
+19,Defence Colony,3,1,3,1,0,3,0,11,0
+20,Mallasandra,0,0,2,0,0,0,0,2,0
+21,T Dasarahalli,3,0,0,1,0,1,0,5,0
+22,Chokkasandra,2,2,2,2,0,1,0,9,0
+23,Nelagadderanahalli,1,0,5,2,0,5,0,13,0
+24,Rajagopal Nagar,0,2,0,0,0,1,0,3,0
+25,Rajeshwari Nagar,0,1,1,0,0,0,0,2,0
+26,Hegganahalli,2,0,1,0,0,2,0,5,0
+27,Sunkadakatte,2,1,0,1,0,1,0,5,0
+28,Dodda Bidarakallu,1,1,4,0,0,5,0,11,0
+29,Vidyamanyanagar,1,0,2,1,0,2,0,6,0
+30,Herohalli,0,0,0,1,0,0,0,1,0
+31,Doddagollarahatti,3,1,6,5,0,2,0,17,0
+32,Ullal,4,0,9,3,0,1,0,17,0
+33,Kengeri,4,1,4,3,0,1,0,13,0
+34,Bande Mutt,4,1,4,2,1,7,0,19,0
+35,Hemmigepura,3,6,16,12,0,15,0,52,0
+36,Chatrapati Shivaji,3,1,2,0,0,17,0,24,1
+37,Chanakya,2,0,3,0,0,0,0,5,0
+38,J P Park,1,1,2,0,0,0,0,4,0
+39,Kanneshwara Rama,2,1,3,1,0,4,0,11,0
+40,Veeramadakari,1,0,7,6,0,12,0,26,0
+41,Peenya,3,0,2,4,0,9,0,18,0
+42,Lakshmi Devi Nagar,0,0,0,0,0,0,0,0,0
+43,Ranadheera Kanteerava,2,0,1,0,0,0,0,3,0
+44,Veera Sindhura Lakshamana,0,0,0,0,0,0,0,0,0
+45,Vijayanagara Krishnadevaraya,3,2,3,2,0,3,0,13,0
+46,Sir M. Vishweshwaraiah,3,0,2,4,0,2,0,11,0
+47,Nalvadi Krishnaraja Wadior Park,6,4,1,0,0,0,1,12,0
+48,Jnana Bharathi,9,3,9,13,3,6,1,46,2
+49,Rajarajeshwari Nagar,3,2,6,3,0,2,0,17,1
+50,Marappana Palya,4,0,0,0,0,11,0,15,0
+51,Nagapura,24,11,13,5,0,3,1,58,1
+52,Mahalakshimpuram,3,0,2,0,0,1,0,6,0
+53,Nandini Layout,2,0,0,0,0,2,0,4,0
+54,Jai Maruthinagara,0,0,0,0,0,0,0,0,0
+55,Puneet Rajkumar,1,0,1,0,0,0,0,2,0
+56,Shankar Matt,4,1,1,0,0,0,0,6,0
+57,Shakthi Ganapathi Nagar,4,0,1,0,0,1,0,6,0
+58,Vrisabhavathi Nagar,0,0,0,0,0,1,0,1,0
+59,Mattikere,2,2,0,0,0,3,0,7,0
+60,Aramane Nagara,16,9,7,44,2,2,0,80,0
+61,Malleswaram,6,7,9,4,0,5,2,33,0
+62,Subramanya Nagar,4,4,2,1,0,0,0,12,1
+63,Gayithri Nagar,1,1,2,1,0,1,0,6,0
+64,Kadu Malleshwara,9,10,16,6,0,1,0,44,2
+65,Rajamahal Guttahalli,3,4,0,1,0,0,0,8,0
+66,Radhakrishna Temple Ward,0,2,3,0,0,1,0,7,1
+67,Sanjaya Nagar,5,0,10,8,1,4,0,28,0
+68,Vishwanath Nagenahalli,1,2,5,0,0,0,0,8,0
+69,Manorayanapalya,2,2,2,0,0,0,0,6,0
+70,Hebbala,2,1,1,4,0,2,0,10,0
+71,Chamundi Nagara,3,1,3,0,0,0,0,7,0
+72,Ganga Nagar,5,1,1,1,0,0,0,8,0
+73,Jayachamarajendra  Nagar,2,0,2,0,0,0,0,4,0
+74,Kaval Bairasandra,2,7,3,1,0,1,0,14,0
+75,Kushal Nagar,0,1,0,0,0,0,0,1,0
+76,Muneshwara Nagar,0,0,0,0,0,0,0,0,0
+77,Devara Jeevanahalli,0,0,0,0,0,0,0,0,0
+78,S K Garden,0,1,0,0,0,0,0,1,0
+79,Sagayarapuram,1,1,3,0,0,1,0,6,0
+80,Pulikeshinagar,10,10,17,1,0,0,0,38,0
+81,Horamavu,4,5,24,4,1,6,0,45,1
+82,Babusab Palya,4,7,8,7,0,1,1,28,0
+83,Kalkere,2,8,13,1,0,26,0,50,0
+84,Ramamurthy Nagara,5,0,3,2,0,1,0,11,0
+85,Vijinapura,1,3,4,0,0,3,0,11,0
+86,K R Puram,18,7,5,4,0,5,0,39,0
+87,Medahalli,1,6,5,4,0,1,1,18,0
+88,Basavanapura,3,14,7,3,0,5,0,32,0
+89,Devasandra,2,3,4,1,0,12,0,24,2
+90,Mahadevapura,6,10,4,2,0,3,0,25,0
+91,A Narayanapura,4,7,1,0,0,10,0,22,0
+92,Vijnana Nagar,1,8,6,0,0,1,0,16,0
+93,HAL Airport,3,4,4,2,0,10,1,24,0
+94,Hennur,7,4,8,7,0,6,0,32,0
+95,Nagavara,1,1,1,0,0,4,0,7,0
+96,Kadugondanahalli,4,0,1,2,0,5,0,12,0
+97,Venkateshpura,0,1,0,0,0,0,0,1,0
+98,Kacharkanahalli,3,1,1,1,0,4,1,11,0
+99,HRBR Layout,13,18,7,6,0,4,0,48,0
+100,Banasavadi,16,20,9,1,0,2,0,48,0
+101,Kammanahalli,0,0,1,0,0,0,0,1,0
+102,Lingarajapura,1,9,5,3,0,3,0,21,0
+103,Maruthi Seva Nagar,1,1,1,0,0,0,0,4,1
+104,Kadugodi,4,0,5,3,0,1,0,13,0
+105,Belathur,6,2,8,2,1,13,0,33,1
+106,Hudi,4,3,11,5,0,17,1,42,1
+107,Garudachar Playa,2,6,3,0,0,17,0,28,0
+108,Dodda Nekkundi,2,7,6,3,0,25,3,46,0
+109,AECS Layout,11,6,11,1,0,1,0,31,1
+110,Whitefield,11,12,22,1,0,10,5,63,2
+111,Hagadur,3,5,10,0,0,0,0,19,1
+112,Varthuru,5,12,19,2,0,7,0,45,0
+113,Munnekollala,5,15,11,0,0,2,0,33,0
+114,Marathahalli,3,6,8,1,1,4,10,35,2
+115,Bellanduru,6,3,10,0,0,6,23,49,1
+116,Doddakanahalli,21,20,16,3,1,7,6,75,1
+117,C V Raman Nagar,2,6,6,1,0,4,1,22,2
+118,Lal Bahadur Nagar,4,2,3,1,0,4,0,14,0
+119,New Bayappanahalli,4,3,3,0,0,1,0,11,0
+120,Hoysala Nagar,14,28,18,8,1,1,5,75,0
+121,Old Thippasandra,8,19,13,2,0,4,3,49,0
+122,New Thippasandra,2,6,10,0,0,3,0,21,0
+123,Jalakanteshwara Nagara,2,13,8,0,0,1,0,24,0
+124,Jeevanbhima Nagar,5,4,7,1,0,3,13,33,0
+125,Konena Agrahara,5,8,3,1,0,2,3,23,1
+126,Ramaswamy Palya,1,0,1,2,0,0,0,4,0
+127,Jayamahal,5,2,6,1,0,0,0,14,0
+128,Vasanth Nagar,13,3,13,15,1,2,2,50,1
+129,Sampangiram Nagar,13,10,7,7,2,1,2,44,2
+130,Bharathi Nagar,2,3,3,0,0,0,0,8,0
+131,Ulsoor,4,3,8,4,0,3,11,36,3
+132,Dattatreya Temple,8,7,2,0,0,0,1,18,0
+133,Gandhinagar,5,3,4,7,0,3,1,24,1
+134,Subhash Nagar,2,2,3,0,0,3,0,11,1
+135,Okalipuram,0,0,0,1,0,4,0,5,0
+136,Binnipete,1,0,1,0,0,2,0,5,1
+137,Cottonpete,2,0,0,0,0,1,0,3,0
+138,Chickpete,3,4,1,0,0,0,0,8,0
+139,Dayananda Nagar,1,2,1,1,0,0,0,5,0
+140,Prakash Nagar,2,0,2,2,0,1,0,7,0
+141,Rajaji Nagar,9,2,3,6,0,1,0,21,0
+142,Sriramamandir,11,10,8,4,0,3,0,37,1
+143,Shivanagara,4,3,4,1,0,2,0,14,0
+144,Basaveshwara Nagar,4,2,7,4,0,0,0,17,0
+145,Kamakshipalya,3,2,3,1,0,0,0,9,0
+146,Dr. Raj Kumar Ward,11,5,0,0,0,4,0,20,0
+147,Agrahara Dasarahalli,4,1,2,1,0,0,0,8,0
+148,Govindaraja Nagar,8,8,2,3,0,1,1,23,0
+149,Kaveripura,2,1,0,0,0,4,0,7,0
+150,Marenahalli,11,6,4,0,0,0,0,21,0
+151,Maruthi Mandir ward,3,3,0,0,0,0,0,6,0
+152,Mudalapalya,1,4,0,0,0,0,0,5,0
+153,Nagarabhavi,5,2,2,1,1,0,0,11,0
+154,Chandra Layout,2,2,1,1,1,0,0,7,0
+155,Nayandahalli,2,1,0,0,0,3,0,6,0
+156,Kempapura Agrahara,0,0,0,1,0,1,0,2,0
+157,Vijayanagar,6,5,4,0,0,0,0,16,1
+158,Hosahalli,4,7,1,0,0,0,0,12,0
+159,Hampi Nagar,5,6,5,3,0,0,0,19,0
+160,Bapuji Nagar,0,0,0,0,0,0,0,0,0
+161,Attiguppe,14,5,6,1,0,1,0,27,0
+162,Gali Anjenaya Temple ward,0,2,1,0,0,8,0,11,0
+163,Veerabhadranagar,1,0,1,0,0,2,0,4,0
+164,Avalahalli,2,1,0,0,0,8,0,11,0
+165,Chamrajapet,12,8,8,3,0,1,2,34,0
+166,Chalavadipalya,1,0,1,0,0,1,0,3,0
+167,Jagajivanaram Nagar,2,0,0,0,0,0,0,2,0
+168,Padarayanapura,0,2,2,0,0,0,0,5,1
+169,Devaraj Urs Nagar,0,4,1,0,0,1,0,6,0
+170,Azad Nagar,2,0,0,0,0,1,0,3,0
+171,Sudham Nagara,6,3,1,2,0,2,0,14,0
+172,Dharmaraya Swamy Temple Ward,5,0,5,7,0,2,0,19,0
+173,Sunkenahalli,9,16,11,1,0,0,1,38,0
+174,Vishveshwara Puram,11,15,11,8,0,2,0,47,0
+175,Ashoka Pillar,14,7,13,4,0,2,1,41,0
+176,Someshwara Nagar,16,4,5,3,1,1,0,30,0
+177,Hombegowda Nagara,9,6,11,1,0,3,0,30,0
+178,Domlur,7,13,10,4,0,3,4,41,0
+179,Jogupalya,10,8,16,1,0,0,1,36,0
+180,Agaram,4,3,10,0,0,2,0,19,0
+181,Shantala Nagar,12,10,30,12,1,0,13,87,9
+182,Shanthi Nagar,0,0,13,1,0,8,0,22,0
+183,Neelasandra,2,1,11,1,0,2,0,17,0
+184,Vannarapete,1,2,15,0,0,0,0,18,0
+185,Ejipura,1,1,10,0,0,0,3,16,1
+186,Koramangala,12,8,14,6,1,2,5,51,3
+187,Adugodi,11,9,9,2,0,0,4,36,1
+188,Lakkasandra,2,0,11,2,0,3,0,18,0
+189,Suddagunte Palya,2,2,13,1,2,0,2,24,2
+190,Madivala,10,2,7,1,0,0,0,20,0
+191,Jakkasandra,8,3,10,2,0,0,1,24,0
+192,BTM Layout,4,6,12,3,0,2,1,29,1
+193,N S Palya,8,12,11,0,0,1,0,34,2
+194,Gurappanapalya,2,3,4,0,0,0,0,9,0
+195,Tilak Nagar,2,5,5,2,0,0,1,16,1
+196,Byrasandra,9,15,18,7,0,1,2,52,0
+197,Shakambari Nagar,12,19,5,2,0,1,2,41,0
+198,J P Nagar,6,4,11,0,1,1,3,28,2

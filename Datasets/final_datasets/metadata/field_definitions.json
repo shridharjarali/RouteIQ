@@ -1,0 +1,14 @@
+{
+  "road_network": {
+    "road_type": "Road hierarchy classification",
+    "speed_limit_kmh": "Estimated speed limit",
+    "capacity_pcu_hr": "Estimated capacity per hour"
+  },
+  "traffic_metrics": {
+    "speed_drop": "Difference between off-peak and peak speeds",
+    "travel_time_index_peak": "Relative delay during peak"
+  },
+  "land_use": {
+    "land_use": "Derived category from entity density"
+  }
+}
