@@ -5257,7 +5257,7 @@ return (
             <div className="border-b border-stone-100 py-1">
               <p className="px-4 pt-1 pb-0.5 text-[10px] font-semibold uppercase tracking-widest text-stone-300">App</p>
               {([
-                ["Dark mode", darkMode, () => setDarkMode((v) => !v)],
+                // ["Dark mode", darkMode, () => setDarkMode((v) => !v)],
                 ["High contrast", highContrast, () => setHighContrast((v) => !v)],
                 ["Imperial units", imperial, () => setImperial((v) => !v)],
                 // ["Tools panel", advancedMode, () => { const next = !advancedMode; setAdvancedMode(next); setExperimentalFeatures(next); }],
