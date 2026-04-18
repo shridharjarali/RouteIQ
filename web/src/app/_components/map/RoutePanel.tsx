@@ -131,7 +131,7 @@ export function RoutePanel({
           )}
         </div>
       )}
-
+{/* 
       {onAddPortal && (
         <div className="mx-5 mt-3">
           <button
@@ -145,7 +145,7 @@ export function RoutePanel({
             Add portal
           </button>
         </div>
-      )}
+      )} */}
 
       {onDeleteLine && (
         <div className="mx-5 mt-4">
