@@ -2503,6 +2503,7 @@ useEffect(() => {
 
   const map = new mapboxgl.Map({
     container: containerRef.current,
+    attributionControl: false,
     style: (() => {
       const s = localStorage.getItem("mapStyleMode") as "streets" | "dark" | "satellite" | "satellite-streets" | null;
       switch (s) {
@@ -5282,7 +5283,7 @@ return (
             </div>
 
             {/* Feedback / Bug report */}
-            <div className="py-1">
+            {/* <div className="py-1">
               <button
                 onClick={() => { setShowChangelog(true); setShowSettingsMenu(false); }}
                 className="flex w-full items-center gap-3 px-4 py-2 text-sm text-stone-500 hover:bg-stone-50 hover:text-stone-700 transition-colors"
@@ -5333,7 +5334,7 @@ return (
                 </svg>
                 Report a bug
               </a>
-            </div>
+            </div> */}
           </div>
         )}
       </div>

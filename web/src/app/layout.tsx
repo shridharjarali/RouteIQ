@@ -3,7 +3,7 @@ import "~/styles/globals.css";
 import { type Metadata } from "next";
 
 export const metadata: Metadata = {
-  title: "Transit Planner",
+  title: "RouteIQ",
   description: "Urban transit intelligence",
   icons: [{ rel: "icon", url: "/favicon.ico" }],
 };
