@@ -115,20 +115,30 @@ async def stream_message(
     max_tokens: int = 600,
 ) -> AsyncIterator[str]:
     """Yield raw text chunks. Tries OpenRouter, falls back to Anthropic SDK."""
-    if not OPENROUTER_API_KEY or thread_id in _fallback_threads:
+    # Prefer OpenRouter whenever it is configured.
+    if OPENROUTER_API_KEY:
+        try:
+            async for chunk in _openrouter_stream(thread_id, content, model, max_tokens):
+                yield chunk
+            return
+        except Exception:
+            # Retry with Anthropic only if a Claude key is configured.
+            if CLAUDE_KEY:
+                if thread_id not in _fallback_threads:
+                    _fallback_threads[thread_id] = {"system_prompt": "", "messages": []}
+                async for chunk in _claude_stream(thread_id, content, model, max_tokens):
+                    yield chunk
+                return
+            raise
+
+    if CLAUDE_KEY:
         async for chunk in _claude_stream(thread_id, content, model, max_tokens):
             yield chunk
         return
 
-    try:
-        async for chunk in _openrouter_stream(thread_id, content, model, max_tokens):
-            yield chunk
-    except Exception:
-        # Preserve thread and retry via Claude fallback on provider failure.
-        if thread_id not in _fallback_threads:
-            _fallback_threads[thread_id] = {"system_prompt": "", "messages": []}
-        async for chunk in _claude_stream(thread_id, content, model, max_tokens):
-            yield chunk
+    raise RuntimeError(
+        "No LLM credentials configured. Set OPENROUTER_API_KEY or ANTHROPIC_API_KEY/CLAUDE_KEY."
+    )
 
 
 # ── OpenRouter streaming ───────────────────────────────────────────────────────
@@ -211,6 +221,9 @@ async def _claude_stream(
     max_tokens: int,
 ) -> AsyncIterator[str]:
     import anthropic  # lazy import — only needed if fallback is used
+
+    if not CLAUDE_KEY:
+        raise RuntimeError("Claude fallback requested but no CLAUDE/ANTHROPIC API key is configured.")
 
     thread = _fallback_threads.get(thread_id)
     if not thread:
