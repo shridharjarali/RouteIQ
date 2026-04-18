@@ -95,12 +95,23 @@ function stripBlocks(text: string): string {
 
 function oneLineSummary(text: string, fallback: string): string {
   const cleaned = stripBlocks(text)
+    .replace(/\|/g, " ")
+    .replace(/[*_`#~>-]+/g, " ")
     .replace(/\s+/g, " ")
     .replace(/^[-*]\s*/g, "")
     .trim();
   if (!cleaned) return fallback;
   const firstSentence = cleaned.match(/.+?[.!?](?:\s|$)/)?.[0]?.trim() ?? cleaned;
   return firstSentence.length > 190 ? `${firstSentence.slice(0, 187)}...` : firstSentence;
+}
+
+function escapeHtml(value: string): string {
+  return value
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function deriveDecisionTimeline(agentStates: Record<string, AgentState>, finalRoute: ParsedRoute): CouncilDecision[] {
@@ -194,75 +205,303 @@ function openFullReport(
     ...(agentStates["Planning Commission"] ? ["Planning Commission"] : []),
   ];
 
+  const decisions = finalRoute ? deriveDecisionTimeline(agentStates, finalRoute) : [];
+
+  const challengeContext = [
+    neighbourhoods.length > 0 ? `Priority neighbourhoods reviewed: ${neighbourhoods.join(", ")}.` : "",
+    stations.length > 0 ? `Anchor stations considered: ${stations.join(", ")}.` : "",
+    finalRoute
+      ? `The council had to balance feasibility, coverage, and public acceptance while designing ${finalRoute.name}.`
+      : "The council had to balance feasibility, coverage, and public acceptance while refining route alternatives.",
+  ].filter(Boolean).join(" ");
+
+  const solutionBullets = decisions.length > 0
+    ? decisions.slice(0, 5).map((d) => `${d.member}: ${d.decision}`)
+    : [
+      "Council members reviewed route feasibility, demand, and implementation constraints.",
+      "The planning commission consolidated trade-offs into a final recommendation.",
+    ];
+
+  const benefitBullets = [
+    finalRoute
+      ? `A finalized ${finalRoute.type.toUpperCase()} proposal with ${finalRoute.stops.length} recommended stations.`
+      : "A structured council record with documented trade-offs and planning rationale.",
+    `${allAgents.length} planning perspectives were captured in one deliberation cycle.`,
+    neighbourhoods.length > 0
+      ? `Context alignment with ${neighbourhoods.length} selected neighbourhood${neighbourhoods.length === 1 ? "" : "s"}.`
+      : "Route planning remained flexible for future area targeting.",
+  ];
+
   const agentHTML = allAgents.map((name) => {
     const s = agentStates[name]!;
     const rawText = stripBlocks(s.text);
     return `
-      <section style="margin-bottom:2rem;padding:1.25rem 1.5rem;border-radius:12px;border-left:4px solid ${s.color};background:#fafafa;">
-        <div style="display:flex;align-items:center;gap:.6rem;margin-bottom:.75rem;">
-          <span style="width:10px;height:10px;border-radius:50%;background:${s.color};flex-shrink:0;"></span>
-          <strong style="font-size:.95rem;color:#1c1917;">${s.agent}</strong>
-          <span style="font-size:.8rem;color:#a8a29e;margin-left:.25rem;">${s.role}</span>
+      <section style="margin-bottom:1.2rem;padding:0;">
+        <div style="margin-bottom:.4rem;">
+          <strong>${escapeHtml(s.agent)}</strong>
+          <span style="margin-left:.35rem;">${escapeHtml(s.role)}</span>
         </div>
-        <div class="md-body" data-md="${encodeURIComponent(rawText)}" style="font-size:.875rem;line-height:1.65;color:#44403c;margin:0;"></div>
-        ${s.quote ? `<blockquote style="margin:.9rem 0 0;padding:.6rem 1rem;border-left:3px solid ${s.color}40;color:${s.color};font-style:italic;font-size:.83rem;">"${s.quote}"</blockquote>` : ""}
+        <div class="md-body" data-md="${encodeURIComponent(rawText)}" style="line-height:1.7;margin:0;"></div>
+        ${s.quote ? `<p style="margin:.65rem 0 0;font-style:italic;">"${escapeHtml(s.quote)}"</p>` : ""}
       </section>`;
   }).join("\n");
 
   const stopsList = finalRoute
     ? finalRoute.stops.map((s, i) =>
-        `<li style="padding:.2rem 0;font-size:.85rem;color:#44403c;">${i + 1}. ${s.name} <span style="color:#a8a29e;font-size:.78rem;">(${s.coords[1].toFixed(4)}, ${s.coords[0].toFixed(4)})</span></li>`
+        `<li style="padding:.2rem 0;">${i + 1}. ${escapeHtml(s.name)} <span>(${s.coords[1].toFixed(4)}, ${s.coords[0].toFixed(4)})</span></li>`
       ).join("")
     : "";
+
+  const neighbourhoodChips = neighbourhoods.map((n) => `<span class="chip">${escapeHtml(n)}</span>`).join("");
+  const stationChips = stations.map((s) => `<span class="chip">${escapeHtml(s)}</span>`).join("");
+  const solutionItems = solutionBullets.map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+  const benefitItems = benefitBullets.map((item) => `<li>${escapeHtml(item)}</li>`).join("");
 
   const html = `<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${finalRoute?.name ?? "Transit Council"} — Full Report</title>
+<title>${escapeHtml(finalRoute?.name ?? "Transit Council")} — Final Council Report</title>
 <style>
-  body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;max-width:780px;margin:0 auto;padding:2.5rem 1.5rem;color:#1c1917;background:#fff;}
-  h1{font-size:1.5rem;font-weight:700;margin:0 0 .25rem;}
-  .meta{font-size:.82rem;color:#a8a29e;margin-bottom:2rem;}
-  .chips{display:flex;flex-wrap:wrap;gap:.4rem;margin-bottom:1.75rem;}
-  .chip{padding:.25rem .65rem;border-radius:99px;font-size:.78rem;font-weight:500;}
-  .chip-nb{background:#eef2ff;color:#4f46e5;}
-  .chip-st{background:#f5f5f4;color:#57534e;}
-  h2{font-size:1rem;font-weight:600;color:#1c1917;margin:0 0 1rem;border-bottom:1px solid #e7e5e4;padding-bottom:.5rem;}
-  .route-header{display:flex;align-items:center;gap:.75rem;padding:1rem 1.25rem;background:#f9f9f8;border-radius:10px;margin-bottom:1.5rem;}
-  .route-swatch{width:36px;height:12px;border-radius:99px;}
-  ul{margin:.5rem 0 0;padding-left:0;list-style:none;}
-  .md-body p{margin:.4rem 0;} .md-body ul,.md-body ol{padding-left:1.25rem;margin:.4rem 0;}
-  .md-body strong{font-weight:600;} .md-body h1,.md-body h2,.md-body h3{font-weight:600;margin:.75rem 0 .25rem;}
-  @media print{body{padding:1rem;}}
+  :root { --body-size: 1.1rem; }
+  html { scroll-behavior: smooth; }
+  body {
+    margin: 0;
+    font-family: serif;
+    -webkit-font-smoothing: antialiased;
+  }
+  .wrap {
+    max-width: 1180px;
+    margin: 0 auto;
+    padding: 3rem 1.25rem;
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 2.5rem;
+  }
+  .toc {
+    display: none;
+  }
+  .toc nav {
+    position: sticky;
+    top: 2rem;
+    display: flex;
+    flex-direction: column;
+    gap: .8rem;
+  }
+  .toc button {
+    border: 0;
+    padding: .15rem 0;
+    background: transparent;
+    text-align: left;
+    cursor: pointer;
+    font-family: serif;
+    font-size: 1.35rem;
+    transition: opacity .2s ease;
+    opacity: .6;
+  }
+  .toc button.active,
+  .toc button:hover {
+    opacity: 1;
+  }
+  .main { max-width: 780px; }
+  section {
+    scroll-margin-top: 88px;
+    margin-bottom: 3.3rem;
+  }
+  h1 {
+    font-size: clamp(2rem, 3.4vw, 2.9rem);
+    margin: 0 0 .5rem;
+    letter-spacing: -.02em;
+  }
+  h2 {
+    font-size: clamp(1.75rem, 3vw, 2.45rem);
+    margin: 0 0 .95rem;
+    letter-spacing: -.02em;
+  }
+  p.meta {
+    margin: 0 0 1rem;
+    font-size: var(--body-size);
+    font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  p.lead {
+    margin: 0 0 1rem;
+    font-size: var(--body-size);
+    line-height: 1.78;
+    font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: .45rem;
+    margin: 1rem 0 1.35rem;
+  }
+  .chip {
+    border-radius: 999px;
+    padding: .3rem .7rem;
+    font-size: var(--body-size);
+    font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  .points {
+    margin: 1rem 0 1.35rem;
+    padding-left: 1.2rem;
+    list-style: disc;
+    display: block;
+  }
+  .points li {
+    display: list-item;
+    margin-bottom: .55rem;
+    font-size: var(--body-size);
+    font-family: ui-sans-serif, system-ui, sans-serif;
+    line-height: 1.55;
+  }
+  .route-card {
+    padding: .9rem 1rem;
+    margin: 1rem 0;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: .65rem;
+    font-size: var(--body-size);
+    font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  .agent-grid {
+    margin-top: 1.1rem;
+    display: grid;
+    gap: .9rem;
+  }
+  .stops {
+    margin: .8rem 0 0;
+    padding-left: 0;
+    list-style: none;
+    font-size: var(--body-size);
+    font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  .agent-grid strong,
+  .agent-grid span,
+  .md-body,
+  .md-body p,
+  .md-body li,
+  .md-body td,
+  .md-body th {
+    font-size: var(--body-size);
+    font-family: ui-sans-serif, system-ui, sans-serif;
+  }
+  .md-body p { margin: .4rem 0; }
+  .md-body ul, .md-body ol { margin: .4rem 0; padding-left: 1.2rem; }
+  .md-body strong { font-weight: 700; }
+  .md-body table {
+    width: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+    margin: .6rem 0;
+  }
+  .md-body th,
+  .md-body td {
+    text-align: left;
+    padding: .25rem .35rem;
+    vertical-align: top;
+    word-break: break-word;
+  }
+  @media (min-width: 980px) {
+    .wrap {
+      grid-template-columns: minmax(220px, 280px) minmax(0, 1fr);
+      gap: 4rem;
+      padding-top: 4rem;
+    }
+    .toc {
+      display: block;
+    }
+  }
+  @media print {
+    .wrap { display: block; }
+    .toc { display: none; }
+    section { break-inside: avoid; }
+  }
 </style>
 <script src="https://cdn.jsdelivr.net/npm/marked@9/marked.min.js"><\/script>
 <script>
   window.addEventListener('DOMContentLoaded', function() {
     document.querySelectorAll('.md-body[data-md]').forEach(function(el) {
-      el.innerHTML = marked.parse(decodeURIComponent(el.getAttribute('data-md') || ''));
+      el.innerHTML = marked.parse(decodeURIComponent(el.getAttribute('data-md') || ''), { gfm: true, breaks: true });
     });
+
+    const sections = ['the-challenge', 'the-solution', 'the-benefits'];
+    const links = sections.reduce(function(acc, id) {
+      const el = document.getElementById('toc-' + id);
+      if (el) acc[id] = el;
+      return acc;
+    }, {});
+
+    function setActive(id) {
+      Object.keys(links).forEach(function(key) {
+        if (key === id) links[key].classList.add('active');
+        else links[key].classList.remove('active');
+      });
+    }
+
+    const observer = new IntersectionObserver(function(entries) {
+      entries.forEach(function(entry) {
+        if (entry.isIntersecting) setActive(entry.target.id);
+      });
+    }, { rootMargin: '-20% 0% -70% 0%', threshold: 0 });
+
+    sections.forEach(function(id) {
+      const sec = document.getElementById(id);
+      if (sec) observer.observe(sec);
+      const btn = links[id];
+      if (btn) {
+        btn.addEventListener('click', function() {
+          const node = document.getElementById(id);
+          if (!node) return;
+          window.scrollTo({ top: node.offsetTop - 80, behavior: 'smooth' });
+        });
+      }
+    });
+
+    setActive('the-challenge');
   });
 <\/script>
 </head>
 <body>
-<h1>${finalRoute?.name ?? "Transit Council Deliberation"}</h1>
-<p class="meta">Generated ${timestamp.toLocaleString()}</p>
-${(neighbourhoods.length > 0 || stations.length > 0) ? `<div class="chips">
-  ${neighbourhoods.map((n) => `<span class="chip chip-nb">${n}</span>`).join("")}
-  ${stations.map((s) => `<span class="chip chip-st">${s}</span>`).join("")}
-</div>` : ""}
-${finalRoute ? `<h2>Final Route</h2>
-<div class="route-header">
-  <span class="route-swatch" style="background:${finalRoute.color};"></span>
-  <strong style="font-size:1rem;">${finalRoute.name}</strong>
-  <span style="text-transform:capitalize;font-size:.85rem;color:#a8a29e;margin-left:.25rem;">${finalRoute.type}</span>
-  <span style="margin-left:auto;font-size:.85rem;color:#a8a29e;">${finalRoute.stops.length} stations</span>
-</div>
-<ul>${stopsList}</ul><br>` : ""}
-<h2>Council Deliberation</h2>
-${agentHTML}
+  <div class="wrap">
+    <aside class="toc">
+      <nav>
+        <button id="toc-the-challenge" type="button">The Challenge</button>
+        <button id="toc-the-solution" type="button">The Solution</button>
+        <button id="toc-the-benefits" type="button">The Benefits</button>
+      </nav>
+    </aside>
+
+    <main class="main">
+      <section id="the-challenge">
+        <h1>${escapeHtml(finalRoute?.name ?? "Transit Council Final Report")}</h1>
+        <p class="meta">Generated ${escapeHtml(timestamp.toLocaleString())}</p>
+        <h2>The Challenge</h2>
+        <p class="lead">${escapeHtml(challengeContext || "The council needed to identify a route that balanced technical feasibility, resident impact, and long-term network value.")}</p>
+        ${(neighbourhoods.length > 0 || stations.length > 0) ? `<div class="chips">${neighbourhoodChips}${stationChips}</div>` : ""}
+      </section>
+
+      <section id="the-solution">
+        <h2>The Solution</h2>
+        <p class="lead">The council produced a structured recommendation by combining specialist critiques and final commission arbitration.</p>
+        <ul class="points">${solutionItems}</ul>
+        ${finalRoute ? `<div class="route-card">
+          <strong>${escapeHtml(finalRoute.name)}</strong>
+          <span style="text-transform:uppercase;letter-spacing:.08em;">${escapeHtml(finalRoute.type)}</span>
+          <span style="margin-left:auto;">${finalRoute.stops.length} stations</span>
+        </div>
+        <ul class="stops">${stopsList}</ul>` : ""}
+        <div class="agent-grid">${agentHTML}</div>
+      </section>
+
+      <section id="the-benefits">
+        <h2>The Benefits</h2>
+        <p class="lead">This final report captures what was decided, why it was chosen, and how each council voice influenced the recommendation.</p>
+        <ul class="points">${benefitItems}</ul>
+      </section>
+    </main>
+  </div>
 </body>
 </html>`;
 
