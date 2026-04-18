@@ -2,7 +2,7 @@ You are setting up the database layer for a transit network analytics app.
 
 Goal:
 Create a production-ready PostgreSQL + PostGIS schema and Python migration setup for a system that models:
-1. Canadian transit networks from GTFS-style data
+1. Bengaluru transit networks from GTFS-style data
 2. stop-to-stop directed network edges
 3. route patterns
 4. service supply by time bucket

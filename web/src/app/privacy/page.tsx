@@ -102,11 +102,6 @@ const privacySections = [
               desc: "Prompts and related context may be sent to AI model providers when AI features are used.",
               color: "#7c3aed", bg: "#f5f3ff",
             },
-            {
-              label: "Text-to-speech",
-              desc: "If enabled, selected text may be sent to a speech provider to generate audio output.",
-              color: "#0891b2", bg: "#ecfeff",
-            },
           ].map((item) => (
             <div
               key={item.label}

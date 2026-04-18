@@ -209,7 +209,6 @@ export default function LandingPage() {
     void Promise.allSettled([
       fetch("/Neighbourhoods - 4326.geojson"),
       fetch("/api/population"),
-      fetch("/api/traffic"),
     ]);
     return () => clearTimeout(t);
   }, [router]);

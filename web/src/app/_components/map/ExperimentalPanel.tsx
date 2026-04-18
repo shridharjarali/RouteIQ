@@ -1,7 +1,7 @@
 // IDEAS TO IMPLEMENT NEXT (experimental):
 // - Demographic overlay (age, income, car ownership from StatsCan open data)
 // - GTFS-RT live vehicle positions (poll /gotransit/realtime, render moving dots)
-// - Station 3D viz with AI-generated streetview renders (OpenRouter image API)
+// - Station 3D viz with AI-generated concept renders
 // - Property acquisition cost estimator (MPAC / land value lookup)
 // - Noise contour modeling (Lden dB rings based on speed, frequency, track type)
 // - Interoperability scoring (how well new lines connect to existing hubs)
@@ -1180,8 +1180,8 @@ export function ExperimentalPanel({
                 <div className="space-y-2">
                   <div className="rounded-lg border border-dashed border-stone-200 bg-stone-50 px-3 py-4 text-center space-y-1">
                     <p className="text-xs font-semibold text-stone-500">Station Concept Render</p>
-                    <p className="text-[10px] text-stone-400">AI-generated streetview composite with proposed station box overlay.</p>
-                    <p className="text-[9px] text-stone-300 mt-1">Requires Streetview API + image generation endpoint</p>
+                    <p className="text-[10px] text-stone-400">AI-generated concept composite with proposed station box overlay.</p>
+                    <p className="text-[9px] text-stone-300 mt-1">Requires image generation endpoint</p>
                   </div>
                   <div>
                     <SectionLabel>Station type</SectionLabel>

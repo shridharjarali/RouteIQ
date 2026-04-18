@@ -11,7 +11,6 @@ export const env = createEnv({
     SUPABASE_KEY: z.string().min(1),
     OPENROUTER_API_KEY: z.string().min(1).optional(),
     MODEL: z.string().min(1).optional(),
-    ELEVENLABS_KEY: z.string().min(1),
     DISCORD_WEBHOOK_URL: z.string().url().optional(),
     NODE_ENV: z
       .enum(["development", "test", "production"])
@@ -36,7 +35,6 @@ export const env = createEnv({
     SUPABASE_KEY: process.env.SUPABASE_KEY,
     OPENROUTER_API_KEY: process.env.OPENROUTER_API_KEY,
     MODEL: process.env.MODEL,
-    ELEVENLABS_KEY: process.env.ELEVENLABS_KEY,
     NODE_ENV: process.env.NODE_ENV,
 
     NEXT_PUBLIC_MAPBOX_TOKEN: process.env.NEXT_PUBLIC_MAPBOX_TOKEN,

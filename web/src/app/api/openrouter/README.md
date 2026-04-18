@@ -129,7 +129,7 @@ export function MyComponent() {
 ### Using Custom System Prompts
 
 ```tsx
-const customPrompt = `You are a transit planning expert for Toronto.
+const customPrompt = `You are a transit planning expert for Bengaluru.
 Help users design efficient public transit routes.`;
 
 const { sendMessage } = useOpenRouter(customPrompt);

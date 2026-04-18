@@ -23,7 +23,7 @@ echo "2. Sending a message (non-streaming)..."
 MESSAGE_RESPONSE=$(curl -s -X POST http://localhost:3000/api/openrouter/message \
   -H "Content-Type: application/json" \
   -d "{
-    \"message\": \"Hello! Can you suggest a new transit line for Toronto?\",
+    \"message\": \"Hello! Can you suggest a new transit line for Bengaluru?\",
     \"assistantId\": \"$ASSISTANT_ID\"
   }")
 

@@ -819,12 +819,9 @@ export function TransitMap() {
   const [disabledStops, setDisabledStops] = useState<Set<string>>(new Set());
   const [showHeatmap, setShowHeatmap] = useState(false);
   const [isBirdsEye, setIsBirdsEye] = useState(false);
-  const [showTraffic, setShowTraffic] = useState(false);
-  const [trafficLoading, setTrafficLoading] = useState(false);
   const [popLoading, setPopLoading] = useState(true);
   const [mapLoaded, setMapLoaded] = useState(false);
   const [populationGeoJSON, setPopulationGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
-  const [trafficGeoJSON, setTrafficGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
   const [metroLinesGeoJSON, setMetroLinesGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
   const [metroStationsGeoJSON, setMetroStationsGeoJSON] = useState<GeoJSON.FeatureCollection<GeoJSON.Point> | null>(null);
   const [archiveBusRoutes, setArchiveBusRoutes] = useState<Route[]>([]);
@@ -1267,7 +1264,6 @@ export function TransitMap() {
   useEffect(() => {
     const get = (k: string) => localStorage.getItem(k) === "1";
     setShowHeatmap(get("t_showHeatmap"));
-    setShowTraffic(get("t_showTraffic"));
     setAdvancedMode(get("t_advancedMode"));
     setExperimentalFeatures(get("t_experimentalFeatures"));
     setImperial(get("t_imperial"));
@@ -1279,7 +1275,6 @@ export function TransitMap() {
 
   // Persist toggles to localStorage
   useEffect(() => { localStorage.setItem("t_showHeatmap", showHeatmap ? "1" : "0"); }, [showHeatmap]);
-  useEffect(() => { localStorage.setItem("t_showTraffic", showTraffic ? "1" : "0"); }, [showTraffic]);
   useEffect(() => { localStorage.setItem("t_experimentalFeatures", experimentalFeatures ? "1" : "0"); }, [experimentalFeatures]);
   useEffect(() => { localStorage.setItem("t_advancedMode", advancedMode ? "1" : "0"); }, [advancedMode]);
   useEffect(() => { localStorage.setItem("t_imperial", imperial ? "1" : "0"); }, [imperial]);
@@ -2473,45 +2468,6 @@ useEffect(() => {
   return () => { cancelled = true; };
 }, []);
 
-// ── fetch traffic data from Supabase via API
-useEffect(() => {
-  let cancelled = false;
-  setTrafficLoading(true);
-  fetch("/api/traffic")
-    .then(async (res) => {
-      const payload = await res.json();
-      if (!res.ok) {
-        const message = typeof payload?.error === "string" ? payload.error : `HTTP ${res.status}`;
-        throw new Error(message);
-      }
-      return payload;
-    })
-    .then((fc: unknown) => {
-      if (cancelled) return;
-      if (!fc || typeof fc !== "object" || (fc as { type?: string }).type !== "FeatureCollection" || !Array.isArray((fc as { features?: unknown }).features)) {
-        console.warn("[traffic] Invalid FeatureCollection payload", fc);
-        setTrafficGeoJSON(null);
-        return;
-      }
-      const validFc = fc as GeoJSON.FeatureCollection;
-      setTrafficGeoJSON(validFc);
-      const map = mapRef.current;
-      if (map && map.isStyleLoaded()) {
-        const src = map.getSource("traffic") as mapboxgl.GeoJSONSource | undefined;
-        if (src) {
-          src.setData(validFc);
-        }
-      }
-    })
-    .catch((err) => {
-      console.error("Failed to fetch traffic data:", err);
-    })
-    .finally(() => {
-      if (!cancelled) setTrafficLoading(false);
-    });
-  return () => { cancelled = true; };
-}, []);
-
 // ── init map
 useEffect(() => {
   if (!containerRef.current || mapRef.current) return;
@@ -2818,45 +2774,6 @@ useEffect(() => {
     );
 
     // Population circle points removed entirely for a natural continuous heatmap look
-
-
-    // Traffic lines — initialize with empty data, then sync via effect
-    map.addSource("traffic", {
-      type: "geojson",
-      data: { type: "FeatureCollection" as const, features: [] },
-    });
-
-    map.addLayer(
-      {
-        id: "traffic-lines",
-        type: "line",
-        source: "traffic",
-        layout: { "line-join": "round", "line-cap": "round", visibility: "none" },
-        paint: {
-          "line-width": ["interpolate", ["linear"], ["zoom"], 10, 1.5, 14, 4],
-          "line-color": [
-            "case",
-            ["!=", ["get", "avg_traffic"], null],
-            [
-              "match",
-              ["get", "traffic_color"],
-              "green",
-              "#22c55e",
-              "yellow",
-              "#f59e0b",
-              "red",
-              "#ef4444",
-              "#22c55e"
-            ],
-            "#22c55e"
-          ],
-
-          "line-opacity": 0.5,
-        },
-      },
-      firstLabelLayer,
-    );
-
     // ── Shared bus layers (2 GeoJSON sources, 4 layers — replaces per-route bus layers)
     const visibleBusRouteIds = new Set(
       BUS_ROUTES.filter((r) => !hiddenRoutes.has(r.id)).map((r) => r.id),
@@ -3300,19 +3217,6 @@ useEffect(() => {
   (map.getSource("imported-metro-lines") as mapboxgl.GeoJSONSource).setData(metroLinesGeoJSON);
 }, [metroLinesGeoJSON, mapLoaded, useImportedMetro]);
 
-// ── keep traffic source in sync; re-adds layer if wiped by style switch
-useEffect(() => {
-  const map = mapRef.current;
-  if (!map || !mapLoaded || !trafficGeoJSON) return;
-  const firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id;
-  if (!map.getSource("traffic")) {
-    map.addSource("traffic", { type: "geojson", data: trafficGeoJSON });
-    map.addLayer({ id: "traffic-lines", type: "line", source: "traffic", layout: { "line-join": "round", "line-cap": "round", visibility: showTraffic ? "visible" : "none" }, paint: { "line-width": ["interpolate", ["linear"], ["zoom"], 10, 1.5, 14, 4], "line-color": ["case", ["!=", ["get", "avg_traffic"], null], ["match", ["get", "traffic_color"], "green", "#22c55e", "yellow", "#f59e0b", "red", "#ef4444", "#22c55e"], "#22c55e"], "line-opacity": 0.5 } }, firstLabelLayer);
-    return;
-  }
-  (map.getSource("traffic") as mapboxgl.GeoJSONSource).setData(trafficGeoJSON);
-}, [trafficGeoJSON, mapLoaded]);
-
 // ── keep bus lines source in sync (archive or built-in)
 useEffect(() => {
   const map = mapRef.current;
@@ -3340,15 +3244,6 @@ useEffect(() => {
     map.setLayoutProperty("population-heatmap", "visibility", vis);
   }
 }, [showHeatmap, mapLoaded]);
-
-// ── traffic lines visibility toggle
-useEffect(() => {
-  const map = mapRef.current;
-  if (!map || !mapLoaded) return;
-  if (map.getLayer("traffic-lines")) {
-    map.setLayoutProperty("traffic-lines", "visibility", showTraffic ? "visible" : "none");
-  }
-}, [showTraffic, mapLoaded, trafficGeoJSON]);
 
 // ── per-route visibility toggle
 useEffect(() => {
@@ -4622,12 +4517,9 @@ return (
       <div className="absolute bottom-6 left-6 pointer-events-auto z-20">
         <NeighbourhoodPanel
           name={focusedNeighbourhood.name}
-          lat={focusedNeighbourhood.lat}
-          lng={focusedNeighbourhood.lng}
           geometry={focusedNeighbourhood.geometry}
           wardProperties={focusedNeighbourhood.properties}
           popRawData={popRawData}
-          trafficFeatures={trafficGeoJSON?.features ?? []}
           onClose={() => setFocusedNeighbourhood(null)}
         />
       </div>
@@ -5367,7 +5259,7 @@ return (
                 ["High contrast", highContrast, () => setHighContrast((v) => !v)],
                 ["Imperial units", imperial, () => setImperial((v) => !v)],
                 // ["Tools panel", advancedMode, () => { const next = !advancedMode; setAdvancedMode(next); setExperimentalFeatures(next); }],
-                ...(experimentalFeatures ? [["GO Transit", showGoTrain, () => setShowGoTrain((v) => !v)] as [string, boolean, () => void]] : []),
+                ...(experimentalFeatures ? [["Suburban Rail", showGoTrain, () => setShowGoTrain((v) => !v)] as [string, boolean, () => void]] : []),
               ] as [string, boolean, () => void][]).map(([label, on, toggle]) => (
                 <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
                   <span>{label}</span>

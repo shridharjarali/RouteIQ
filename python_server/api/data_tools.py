@@ -122,13 +122,13 @@ async def get_stops_near_point(
 
 
 async def snap_to_nearest_stop(lon: float, lat: float) -> dict[str, Any] | None:
-    """Return the single closest real TTC stop within 300 m, or None."""
+    """Return the single closest real transit stop within 300 m, or None."""
     stops = await get_stops_near_point(lon, lat, 300)
     return stops[0] if stops else None
 
 
 async def check_transfer_at_location(lon: float, lat: float) -> list[dict[str, Any]]:
-    """Return all existing TTC stops within 400 m (for transfer detection)."""
+    """Return all existing transit stops within 400 m (for transfer detection)."""
     return await get_stops_near_point(lon, lat, 400)
 
 

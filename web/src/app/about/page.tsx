@@ -35,8 +35,8 @@ const features = [
       </svg>
     ),
     color: "#d97706", bg: "#fffbeb",
-    title: "Population & Traffic Data",
-    description: "Overlay census population density and traffic patterns. Instantly see how many people your proposed route will serve.",
+    title: "Population Data",
+    description: "Overlay census population density and instantly estimate how many people your proposed route will serve.",
   },
   {
     icon: (
@@ -56,7 +56,7 @@ const features = [
     ),
     color: "#16a34a", bg: "#f0fdf4",
     title: "Neighbourhood Intelligence",
-    description: "Click any area to see population density, traffic levels, employment data, and street-level context — all in one place.",
+    description: "Click any area to see population density, ward details, employment data, and nearby transit context — all in one place.",
   },
   {
     icon: (

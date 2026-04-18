@@ -249,7 +249,7 @@ export default function UserDocsPage() {
           <SectionHeading id="map-basics">Map Basics</SectionHeading>
           <BulletList items={[
             "Pan and zoom like any standard web map.",
-            "Use the top-center toggles to show/hide overlays such as Population Density and Traffic.",
+            "Use the top-center toggles to show/hide overlays such as Population Density.",
             "Switch tools in the top-center draw toolbar: Explore mode (browse), Select neighbourhoods, and Boundary drawing.",
           ]} />
           <Callout type="tip">
@@ -292,7 +292,7 @@ export default function UserDocsPage() {
             "Use Select Neighbourhoods mode to click neighbourhood polygons and build context for planning.",
             "Use Boundary mode to draw a freeform polygon area of interest on the map.",
             "Selected neighbourhoods and boundaries are used as planning context in the AI council flow.",
-            "Click a neighbourhood to view population density, traffic levels, and employment data.",
+            "Click a neighbourhood to view population density, ward details, and employment data.",
           ]} />
 
           {/* GTFS */}

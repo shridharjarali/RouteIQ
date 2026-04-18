@@ -34,12 +34,9 @@
 #       - web
 #       - web-backend
 
-
 # networks:
 #   proxy_net:
 #     external: true
-
-
 
 # name: ${COMPOSE_PROJECT_NAME:-genghis-routing}
 
@@ -77,7 +74,6 @@
 #       - web
 #       - web-backend
 
-
 # networks:
 #   proxy_net:
 #     external: true
@@ -97,7 +93,7 @@ services:
       # Map your standard DATABASE_URL to the specific names the Python server wants
       - DATABASE_URL_PYTHON=${DATABASE_URL}
       - DATABASE_URL_PYTHON_RIDERSHIP=${DATABASE_URL}
-      
+
     ports:
       - "8000:8080"
     networks:

@@ -28,7 +28,7 @@ function MyComponent() {
   const { messages, sendMessage, isLoading } = useOpenRouter(customPrompt);
 
   const handleAsk = async () => {
-    await sendMessage("Suggest a new subway line for Toronto");
+    await sendMessage("Suggest a new metro line for Bengaluru");
   };
 
   return (

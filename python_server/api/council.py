@@ -571,7 +571,7 @@ async def run_council(
             f"  {route}: {', '.join(stops)}" for route, stops in by_route.items()
         )
         brief += (
-            f"\n\n## Existing TTC lines & stops (coords shown for transfer detection)\n{lines_text}\n"
+            f"\n\n## Existing transit lines & stops (coords shown for transfer detection)\n{lines_text}\n"
             "\nMANDATORY TRANSFER RULE: Go through EVERY existing stop listed above one by one. "
             "If any existing stop's coordinates place it within ~400 m of your route corridor, "
             "you MUST include a stop named '<ExistingStation> Transfer' at that exact location. "
@@ -639,7 +639,7 @@ async def run_council(
                 f"Two competing subway proposals are on the table:\n"
                 f"**Alex's route** ({alex_axis} corridor): {', '.join(alex_stops) or '(none)'}\n"
                 f"**Jordan's route** ({jordan_axis.split('(')[0].strip()} corridor): {', '.join(jordan_stops) or '(none)'}\n"
-                f"Affected neighbourhoods: {', '.join(neighbourhoods) or 'Toronto'}.\n\n"
+                f"Affected neighbourhoods: {', '.join(neighbourhoods) or 'Bengaluru'}.\n\n"
                 "Use your format exactly. Pick 3 disruptive stations (one from each proposal, one shared if possible). "
                 "One bullet per station. End with your quote block."
             ):
@@ -693,7 +693,7 @@ async def run_council(
 
         route_final = _extract_route(full_com) or route_reb or current
         if route_final:
-            # Densify: fill gaps > 600 m with real TTC stops
+            # Densify: fill gaps > 600 m with real nearby transit stops
             try:
                 route_final = await _densify_route(route_final)
             except Exception:

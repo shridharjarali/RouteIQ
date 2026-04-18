@@ -167,13 +167,13 @@ export function generateGTFS(routes: Route[]): GTFSFiles {
       agency_id:       "1",
       agency_name:     "Transit Planner",
       agency_url:      "https://transit-planner.app",
-      agency_timezone: "America/Toronto",
+      agency_timezone: "Asia/Kolkata",
       agency_lang:     "en",
     },
   ];
 
   // ── 3. calendar.txt ───────────────────────────────────────────────────────
-  // Three generic service calendars cover the vast majority of TTC patterns.
+  // Three generic service calendars cover the vast majority of urban transit patterns.
   const calendarRows: CsvRow[] = [
     { service_id: "everyday", monday: 1, tuesday: 1, wednesday: 1, thursday: 1, friday: 1, saturday: 1, sunday: 1, start_date: "20240101", end_date: "20261231" },
     { service_id: "weekday",  monday: 1, tuesday: 1, wednesday: 1, thursday: 1, friday: 1, saturday: 0, sunday: 0, start_date: "20240101", end_date: "20261231" },

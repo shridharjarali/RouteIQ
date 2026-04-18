@@ -176,31 +176,6 @@ function buildAgentNotes(agentStates: Record<string, AgentState>) {
     .filter((n) => n.note.length > 0);
 }
 
-// Limit TTS to at most 2 sentences
-function truncateToTwoSentences(text: string): string {
-  const sentences = text.match(/[^.!?]+[.!?]+/g) ?? [];
-  return sentences.slice(0, 2).join(" ").trim() || text.slice(0, 120);
-}
-
-async function speakQuote(agent: string, text: string): Promise<void> {
-  const short = truncateToTwoSentences(text);
-  try {
-    const resp = await fetch("/api/tts", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent, text: short }),
-    });
-    if (!resp.ok) return;
-    const blob = await resp.blob();
-    const url = URL.createObjectURL(blob);
-    const audio = new Audio(url);
-    audio.onended = () => URL.revokeObjectURL(url);
-    void audio.play();
-  } catch {
-    // ignore TTS errors silently
-  }
-}
-
 function fmtTime(d: Date): string {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
@@ -605,7 +580,6 @@ export function ChatPanel({
   const agentStatesRef = useRef<Record<string, AgentState>>({});
   const statusRef = useRef<string[]>([]);
   const proposedRoutesRef = useRef<ProposedRoute[]>([]);
-  const spokenQuotesRef = useRef<Set<string>>(new Set());
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const sessionTimestamp = useRef<Date>(new Date());
 
@@ -693,7 +667,6 @@ export function ChatPanel({
       statusRef.current = [];
       setProposedRoutes([]);
       proposedRoutesRef.current = [];
-      spokenQuotesRef.current = new Set();
       setFinalRoute(null);
       setStreaming(false);
       onRoutePreview?.(null);
@@ -728,7 +701,6 @@ export function ChatPanel({
     agentStatesRef.current = {};
     statusRef.current = [];
     proposedRoutesRef.current = [];
-    spokenQuotesRef.current = new Set();
 
     try {
       const resp = await fetch("/api/council", {
@@ -796,11 +768,6 @@ export function ChatPanel({
               if (prev) {
                 agentStatesRef.current = { ...agentStatesRef.current, [evtAgent]: { ...prev, quote } };
                 setAgentStates({ ...agentStatesRef.current });
-              }
-              // Dedup: only speak if this exact quote hasn't been spoken yet
-              if (!spokenQuotesRef.current.has(quote)) {
-                spokenQuotesRef.current.add(quote);
-                void speakQuote(evtAgent, quote);
               }
 
             } else if (evt.type === "agent_end" && evtAgent) {

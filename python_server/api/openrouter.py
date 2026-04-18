@@ -32,7 +32,7 @@ HEADERS = (
     else {}
 )
 
-SYSTEM_PROMPT = """You are a transit route planning assistant for Toronto.
+SYSTEM_PROMPT = """You are a transit route planning assistant for Bengaluru.
 
 You help urban planners design new transit lines. When the user describes a route requirement,
 respond conversationally and helpfully. If they ask you to generate a specific route, also output
@@ -50,7 +50,7 @@ a JSON block at the end of your message in this exact format:
 ```
 
 Coordinates are [longitude, latitude] in WGS84. Only include the JSON block when generating
-an actual route. Use realistic Toronto coordinates. Keep stop names concise.
+an actual route. Use realistic Bengaluru coordinates. Keep stop names concise.
 """
 
 @dataclass

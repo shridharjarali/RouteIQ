@@ -303,7 +303,7 @@ export default function TechnicalDocsPage() {
           <ModuleCard
             name="Neighbourhood Panel"
             path="src/app/_components/map/NeighbourhoodPanel.tsx"
-            description="Shows neighbourhood context: population density, traffic level, employment info, street view imagery, and transit lines in the area."
+            description="Shows neighbourhood context: population density, ward metadata, employment info, and transit lines in the area."
           />
 
           <h3 style={{ fontSize: 15, fontWeight: 600, color: "#1c1917", marginBottom: 10, marginTop: 24 }}>
@@ -341,7 +341,7 @@ export default function TechnicalDocsPage() {
           <ModuleCard
             name="Static Route Data"
             path="src/app/map/transit-data.ts"
-            description="Base routes and stops pre-loaded into the editor. Contains the default Toronto transit network (~745KB). Used as the starting dataset."
+            description="Base routes and stops pre-loaded into the editor. Contains the default Bengaluru transit network (~745KB). Used as the starting dataset."
             color="#d97706"
             bg="#fffbeb"
           />

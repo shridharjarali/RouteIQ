@@ -70,11 +70,11 @@ These are baked into the code and don't change without code modification:
   - Service patterns (hours, frequency)
 - **Examples:**
   ```typescript
-  Line 1: Yonge-University
-  - Coordinates: [-79.3832, 43.6532] → [-79.5279, 43.7940]
-  - Color: #FFCD00 (yellow)
+  Purple Line
+  - Coordinates: [77.5725, 12.9760] → [77.7490, 12.9960]
+  - Color: #7b61ff (purple)
   - Frequency: Every 2-5 min
-  - Type: subway
+  - Type: metro
   ```
 
 ### Neighborhood Boundaries
@@ -83,7 +83,7 @@ These are baked into the code and don't change without code modification:
 
 ### Configuration
 - **Mapbox Token:** From `.env` (NEXT_PUBLIC_MAPBOX_TOKEN)
-- **Default Center:** Bangalore coordinates [-79.3832, 43.6532]
+- **Default Center:** Bengaluru coordinates [77.5946, 12.9716]
 
 ---
 
@@ -288,7 +288,7 @@ const [councilOpen, setCouncilOpen] = useState(false);
 ## 🔑 Key Concepts
 
 ### Routes vs Stops
-- **Route** = A complete transit line (e.g., "Line 1 Yonge-University")
+- **Route** = A complete transit line (e.g., "Purple Line")
   - Contains: name, color, type (subway/bus/etc), list of stops
   
 - **Stop** = Individual station on a route

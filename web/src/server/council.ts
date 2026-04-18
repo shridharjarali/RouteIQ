@@ -46,7 +46,7 @@ const PLANNING_RULES = `PLANNING RULES (apply to all proposals and critiques):
 8. SURROUNDING CONTEXT: Optimise for surrounding demand by placing at least 2 intermediate stops in high-demand areas between far-apart target neighbourhoods, avoiding isolated dead-end branches.
 9. SHORTEST-FEASIBLE ALIGNMENT: For equivalent coverage, prefer the shortest corridor. Avoid loops, backtracking, and large detours that inflate cost.
 10. POPULATION EFFICIENCY: Maximise total people served per kilometre by preferring dense catchments over low-demand deviations.
-11. BENGALURU-ONLY CONTEXT: Use Bengaluru geography, station names, neighbourhood context, and civic framing only. Do not reference Toronto or any non-Bengaluru city.
+11. BENGALURU-ONLY CONTEXT: Use Bengaluru geography, station names, neighbourhood context, and civic framing only. Do not reference any non-Bengaluru city.
 12. HARD OPTIMISATION OBJECTIVE: Minimise total corridor length first, then maximise population served per kilometre, while still satisfying coverage and spacing constraints.`;
 
 const OPTIMISATION_CHECKLIST = `Before finalising any route, explicitly perform this checklist:
@@ -374,7 +374,7 @@ export async function* runCouncil(input: CouncilInput): AsyncGenerator<string> {
     `${typeStr}\n\n` +
     `## City guardrail\n` +
     `- This task is strictly Bengaluru-only.\n` +
-    `- Ignore and do not mention Toronto or other cities, even as examples.\n\n` +
+    `- Ignore and do not mention other cities, even as examples.\n\n` +
     `## Stop demand data\n${dataBrief}\n\n` +
     `## Geographic constraints\n` +
     `- City: Bengaluru\n` +

@@ -1,19 +1,19 @@
 """
-Standalone script to filter a Statistics India census subdivision shapefile
-by province (PRUID) and convert the result to GeoJSON.
+Standalone script to filter an Indian administrative-boundary shapefile
+by state code (STUID) and convert the result to GeoJSON.
 
 Usage:
-    python shapefile-to-geojson.py <input_shapefile> [output_geojson] [--pruid PRUID]
+    python shapefile-to-geojson.py <input_shapefile> [output_geojson] [--stuid STUID]
 
 Examples:
-    # Filter Ontario (PRUID 35) — the default
+    # Filter Karnataka (STUID 29) — the default
     python shapefile-to-geojson.py lda_000b21a_e/lda_000b21a_e.shp
 
-    # Filter Quebec (PRUID 24)
-    python shapefile-to-geojson.py lda_000b21a_e/lda_000b21a_e.shp --pruid 24
+    # Filter Tamil Nadu (STUID 33)
+    python shapefile-to-geojson.py lda_000b21a_e/lda_000b21a_e.shp --stuid 33
 
     # Custom output path
-    python shapefile-to-geojson.py lda_000b21a_e/lda_000b21a_e.shp ontario.geojson
+    python shapefile-to-geojson.py lda_000b21a_e/lda_000b21a_e.shp karnataka.geojson
 """
 
 import argparse
@@ -22,9 +22,9 @@ import sys
 import geopandas as gpd
 
 
-def filter_and_convert(input_path: str, output_path: str, pruid: str) -> int:
+def filter_and_convert(input_path: str, output_path: str, stuid: str) -> int:
     """
-    Read *input_path* shapefile, keep only features where PRUID == *pruid*,
+    Read *input_path* shapefile, keep only features where STUID == *stuid*,
     reproject to WGS 84 (EPSG:4326), and write to *output_path* as GeoJSON.
 
     Returns the number of features written.
@@ -33,11 +33,11 @@ def filter_and_convert(input_path: str, output_path: str, pruid: str) -> int:
     gdf = gpd.read_file(input_path)
 
     print(f"  Total features: {len(gdf)}")
-    filtered = gdf[gdf["PRUID"] == pruid].copy()
-    print(f"  Features with PRUID={pruid}: {len(filtered)}")
+    filtered = gdf[gdf["STUID"] == stuid].copy()
+    print(f"  Features with STUID={stuid}: {len(filtered)}")
 
     if filtered.empty:
-        print(f"Warning: No features found with PRUID={pruid}.")
+        print(f"Warning: No features found with STUID={stuid}.")
         return 0
 
     # Reproject to WGS 84 (standard for GeoJSON)
@@ -53,19 +53,19 @@ def filter_and_convert(input_path: str, output_path: str, pruid: str) -> int:
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Filter a shapefile by PRUID and convert to GeoJSON."
+        description="Filter a shapefile by STUID and convert to GeoJSON."
     )
     parser.add_argument("input", help="Path to the input shapefile (.shp)")
     parser.add_argument(
         "output",
         nargs="?",
         default=None,
-        help="Path for the output GeoJSON file (default: filtered_<pruid>.geojson)",
+        help="Path for the output GeoJSON file (default: filtered_<stuid>.geojson)",
     )
     parser.add_argument(
-        "--pruid",
-        default="35",
-        help="PRUID to filter by (default: 35 for Ontario)",
+        "--stuid",
+        default="29",
+        help="STUID to filter by (default: 29 for Karnataka)",
     )
 
     args = parser.parse_args()
@@ -77,9 +77,9 @@ def main():
     output_path = args.output
     if output_path is None:
         input_dir = os.path.dirname(os.path.abspath(args.input))
-        output_path = os.path.join(input_dir, f"filtered_{args.pruid}.geojson")
+        output_path = os.path.join(input_dir, f"filtered_{args.stuid}.geojson")
 
-    count = filter_and_convert(args.input, output_path, args.pruid)
+    count = filter_and_convert(args.input, output_path, args.stuid)
     print(f"Done — {count} feature(s) written to '{output_path}'.")
 
 

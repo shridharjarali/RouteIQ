@@ -22,7 +22,7 @@ const VERSIONS: Version[] = [
         items: [
           "Copy shareable link — encodes full route state and viewport into a URL",
           "PNG and PDF exports now include a title, date, and route legend overlay",
-          "Schematic SVG export — dark TTC-style line diagram with stop labels",
+          "Schematic SVG export — dark metro-style line diagram with stop labels",
         ],
       },
       {
@@ -40,7 +40,7 @@ const VERSIONS: Version[] = [
         section: "Live vehicles",
         items: [
           "BMTC real-time vehicle positions shown on map — toggle via Tools panel",
-          "Positions update every 15 seconds from TTC GTFS-RT feed",
+          "Positions update every 15 seconds from configured GTFS-RT feed",
         ],
       },
       {
@@ -102,12 +102,12 @@ const VERSIONS: Version[] = [
         ],
       },
       {
-        section: "GO Transit data",
+        section: "Suburban rail data",
         items: [
           "GTFS shapes loaded at runtime from go-rail-shapes.geojson",
           "Station stops from GTFS variant_stops.json",
           "Buses can be placed and road-snapped",
-          "GO Transit is now a toggleable experimental feature — enable via Settings → Tools panel → GO Transit",
+          "Suburban rail is now a toggleable experimental feature — enable via Settings → Tools panel → Suburban Rail",
         ],
       },
       {
