@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import ReactMarkdown from "react-markdown";
+import ReactMarkdown, { type Components } from "react-markdown";
 
 // ── Types ──────────────────────────────────────────────────────────────────────
 
@@ -310,14 +310,14 @@ const CARD_STYLE: React.CSSProperties = {
   boxShadow: "0 1px 4px rgba(0,0,0,0.07)",
 };
 
-const MD = {
-  p: ({ children }: { children: React.ReactNode }) => <p className="mb-0.5 last:mb-0">{children}</p>,
-  strong: ({ children }: { children: React.ReactNode }) => <strong className="font-semibold text-stone-700">{children}</strong>,
-  li: ({ children }: { children: React.ReactNode }) => <li className="ml-3 list-disc">{children}</li>,
-  ul: ({ children }: { children: React.ReactNode }) => <ul className="mb-0.5">{children}</ul>,
-  h1: ({ children }: { children: React.ReactNode }) => <p className="font-semibold text-stone-700">{children}</p>,
-  h2: ({ children }: { children: React.ReactNode }) => <p className="font-semibold text-stone-600">{children}</p>,
-  h3: ({ children }: { children: React.ReactNode }) => <p className="font-medium text-stone-600">{children}</p>,
+const MD: Components = {
+  p: ({ children }) => <p className="mb-0.5 last:mb-0">{children}</p>,
+  strong: ({ children }) => <strong className="font-semibold text-stone-700">{children}</strong>,
+  li: ({ children }) => <li className="ml-3 list-disc">{children}</li>,
+  ul: ({ children }) => <ul className="mb-0.5">{children}</ul>,
+  h1: ({ children }) => <p className="font-semibold text-stone-700">{children}</p>,
+  h2: ({ children }) => <p className="font-semibold text-stone-600">{children}</p>,
+  h3: ({ children }) => <p className="font-medium text-stone-600">{children}</p>,
 };
 
 // ── Single agent card ─────────────────────────────────────────────────────────

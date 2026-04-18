@@ -17,7 +17,7 @@ export type Route = {
   shortName: string;
   color: string;
   textColor: string;
-  type: "subway" | "lrt" | "bus";
+  type: "subway" | "lrt" | "streetcar" | "bus";
   description: string;
   frequency: string;
   servicePattern?: ServicePattern;

@@ -16,7 +16,6 @@ loadEnvConfig(projectRoot);
 
 await import("./src/env.js");
 
-/** @type {import("next").NextConfig} */
 const isDev = process.env.NODE_ENV !== "production";
 
 const csp = [
@@ -37,6 +36,7 @@ const csp = [
   "upgrade-insecure-requests",
 ].join("; ");
 
+/** @type {import("next").NextConfig} */
 const config = {
   images: {
     remotePatterns: [

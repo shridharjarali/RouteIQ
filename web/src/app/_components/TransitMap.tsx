@@ -632,16 +632,19 @@ function estimateCostModel(type: Route["type"], routeLengthKm: number, stationCo
   const perKmCroresByType: Record<Route["type"], number> = {
     subway: 550,
     lrt: 220,
+    streetcar: 220,
     bus: 20,
   };
   const stationCroresByType: Record<Route["type"], number> = {
     subway: 90,
     lrt: 40,
+    streetcar: 40,
     bus: 8,
   };
   const fixedCroresByType: Record<Route["type"], number> = {
     subway: 180,
     lrt: 110,
+    streetcar: 110,
     bus: 20,
   };
 
