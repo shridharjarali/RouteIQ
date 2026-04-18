@@ -1,0 +1,7 @@
+corridor_type,underground_cost_per_km_cr,elevated_cost_per_km_cr,at_grade_cost_per_km_cr,capacity_pphpd,typical_speed_kmh,source,year_of_estimate
+Underground Metro,500.0,,,60000,35,BMRCL DPR Phase 1+2,2019
+Elevated Metro,,250.0,,40000,32,BMRCL DPR Phase 2,2020
+BRT,,,25.0,15000,20,ITDP India BRT Report 2021,2021
+LRT,,,150.0,20000,25,Urban Rail Guidelines India,2020
+Metro Lite,,,120.0,15000,25,MoHUA Metro Lite 2021,2021
+Suburban Rail,,,80.0,30000,50,KRIDE Suburban Rail DPR 2021,2021

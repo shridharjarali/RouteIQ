@@ -1,0 +1,14 @@
+{
+  "roads": "OpenStreetMap",
+  "bus_routes": "OSM Overpass API",
+  "metro": "BMRCL public data",
+  "entities": "OSM POIs",
+  "population": "Derived grid dataset",
+  "traffic": "Simulated/aggregated dataset",
+  "costs": [
+    "BMRCL DPR Phase 1+2",
+    "ITDP India BRT Report",
+    "MoHUA Metro Lite Guidelines",
+    "KRIDE Suburban Rail DPR"
+  ]
+}
