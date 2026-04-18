@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 
 from .openrouter import SYSTEM_PROMPT, create_assistant, create_thread, stream_message
-from .council import run_council
+from .council_langgraph import run_council_langgraph
 
 
 @asynccontextmanager
@@ -132,7 +132,7 @@ async def council(body: CouncilRequest):
     """Run the AI transit council. Streams SSE events for each agent turn."""
 
     async def generate():
-        async for chunk in run_council(
+        async for chunk in run_council_langgraph(
             neighbourhoods=body.neighbourhoods,
             stations=body.stations,
             line_type=body.line_type,

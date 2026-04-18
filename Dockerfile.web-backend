@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir -r /app/requirements.txt && \
 # Copy app code
 COPY python_server /app/python_server
 COPY python_utils /app/python_utils
+COPY web/public /app/web/public
 
 # Create non-root user
 RUN groupadd -g 1001 appuser && \
