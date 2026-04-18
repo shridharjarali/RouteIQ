@@ -27,6 +27,26 @@ import { ChatPanel, type ParsedRoute, type ToolCallEvent } from "./ChatPanel";
 
 type DrawMode = "normal" | "select" | "boundary";
 
+type EntityFeatureProps = {
+  osm_id?: string | number;
+  osm_type?: string;
+  category?: string;
+  name?: string;
+  ward_no?: string | number;
+  ward_name?: string;
+  address?: string;
+};
+
+type SelectedEntity = {
+  osmId: string;
+  osmType: string;
+  category: string;
+  name: string;
+  wardNo: string;
+  wardName: string;
+  address: string | null;
+};
+
 const TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN ?? "";
 const BANGALORE: [number, number] = [77.5946, 12.9716];
 const BENGALURU_CENTER: [number, number] = BANGALORE;
@@ -822,6 +842,9 @@ export function TransitMap() {
   const [popLoading, setPopLoading] = useState(true);
   const [mapLoaded, setMapLoaded] = useState(false);
   const [populationGeoJSON, setPopulationGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [entitiesGeoJSON, setEntitiesGeoJSON] = useState<GeoJSON.FeatureCollection<GeoJSON.Point, EntityFeatureProps> | null>(null);
+  const [selectedEntity, setSelectedEntity] = useState<SelectedEntity | null>(null);
+  const [showEntitiesLayer, setShowEntitiesLayer] = useState(true);
   const [metroLinesGeoJSON, setMetroLinesGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
   const [metroStationsGeoJSON, setMetroStationsGeoJSON] = useState<GeoJSON.FeatureCollection<GeoJSON.Point> | null>(null);
   const [archiveBusRoutes, setArchiveBusRoutes] = useState<Route[]>([]);
@@ -2269,6 +2292,28 @@ useEffect(() => {
     .catch(console.error);
 }, []);
 
+// ── fetch ward entities GeoJSON for map overlay
+useEffect(() => {
+  let cancelled = false;
+  fetch("/all_entities_with_ward.geojson")
+    .then((r) => r.json())
+    .then((data: GeoJSON.FeatureCollection<GeoJSON.Point, EntityFeatureProps>) => {
+      if (cancelled) return;
+      setEntitiesGeoJSON(data);
+      const map = mapRef.current;
+      if (!map) return;
+      const src = map.getSource("ward-entities") as mapboxgl.GeoJSONSource | undefined;
+      if (src) src.setData(data);
+    })
+    .catch((err) => {
+      console.error("Failed to load all_entities_with_ward.geojson:", err);
+    });
+
+  return () => {
+    cancelled = true;
+  };
+}, []);
+
 // ── keep neighbourhood layers alive across style switches and theme changes
 useEffect(() => {
   const map = mapRef.current;
@@ -2331,6 +2376,80 @@ useEffect(() => {
     map.setFeatureState({ source: "neighbourhoods", id }, { selected: true });
   });
 }, [darkMode, mapLoaded]);
+
+// ── keep entities overlay alive across style switches
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !entitiesGeoJSON) return;
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  if (!map.getSource("ward-entities")) {
+    map.addSource("ward-entities", {
+      type: "geojson",
+      data: entitiesGeoJSON,
+    });
+  } else {
+    (map.getSource("ward-entities") as mapboxgl.GeoJSONSource).setData(entitiesGeoJSON);
+  }
+
+  if (!map.getLayer("ward-entities-dots")) {
+    map.addLayer(
+      {
+        id: "ward-entities-dots",
+        type: "circle",
+        source: "ward-entities",
+        minzoom: 11,
+        paint: {
+          "circle-color": [
+            "match",
+            ["get", "category"],
+            "hospital", "#dc2626",
+            "industrial", "#1d4ed8",
+            "school", "#0f766e",
+            "college", "#7c3aed",
+            "it_office", "#ea580c",
+            "mall", "#be123c",
+            "#334155",
+          ] as unknown as string,
+          "circle-radius": ["interpolate", ["linear"], ["zoom"], 11, 2.2, 14, 4.2] as unknown as number,
+          "circle-stroke-color": "#ffffff",
+          "circle-stroke-width": 1,
+          "circle-opacity": 0.9,
+        },
+      },
+      firstLabelLayer,
+    );
+  }
+
+  if (!map.getLayer("ward-entities-selected")) {
+    map.addLayer(
+      {
+        id: "ward-entities-selected",
+        type: "circle",
+        source: "ward-entities",
+        minzoom: 11,
+        filter: ["==", ["to-string", ["get", "osm_id"]], selectedEntity?.osmId ?? "__none__"],
+        paint: {
+          "circle-color": "#ffffff",
+          "circle-radius": ["interpolate", ["linear"], ["zoom"], 11, 3.6, 14, 7] as unknown as number,
+          "circle-stroke-color": "#0f172a",
+          "circle-stroke-width": 2,
+          "circle-opacity": 0.95,
+        },
+      },
+      firstLabelLayer,
+    );
+  }
+}, [entitiesGeoJSON, mapLoaded, selectedEntity?.osmId]);
+
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !map.getLayer("ward-entities-selected")) return;
+  map.setFilter("ward-entities-selected", ["==", ["to-string", ["get", "osm_id"]], selectedEntity?.osmId ?? "__none__"]);
+}, [mapLoaded, selectedEntity?.osmId]);
 
 // ── fetch imported metro station data from CSV in /public
 useEffect(() => {
@@ -2702,6 +2821,88 @@ useEffect(() => {
       }
 
       // Stop propagation so route line clicks don't fire
+      e.preventDefault();
+    });
+
+    map.addSource("ward-entities", {
+      type: "geojson",
+      data: { type: "FeatureCollection", features: [] },
+    });
+
+    map.addLayer(
+      {
+        id: "ward-entities-dots",
+        type: "circle",
+        source: "ward-entities",
+        minzoom: 11,
+        paint: {
+          "circle-color": [
+            "match",
+            ["get", "category"],
+            "hospital", "#dc2626",
+            "industrial", "#1d4ed8",
+            "school", "#0f766e",
+            "college", "#7c3aed",
+            "it_office", "#ea580c",
+            "mall", "#be123c",
+            "#334155",
+          ] as unknown as string,
+          "circle-radius": ["interpolate", ["linear"], ["zoom"], 11, 2.2, 14, 4.2] as unknown as number,
+          "circle-stroke-color": "#ffffff",
+          "circle-stroke-width": 1,
+          "circle-opacity": 0.9,
+        },
+      },
+      firstLabelLayer,
+    );
+
+    map.addLayer(
+      {
+        id: "ward-entities-selected",
+        type: "circle",
+        source: "ward-entities",
+        minzoom: 11,
+        filter: ["==", ["to-string", ["get", "osm_id"]], "__none__"],
+        paint: {
+          "circle-color": "#ffffff",
+          "circle-radius": ["interpolate", ["linear"], ["zoom"], 11, 3.6, 14, 7] as unknown as number,
+          "circle-stroke-color": "#0f172a",
+          "circle-stroke-width": 2,
+          "circle-opacity": 0.95,
+        },
+      },
+      firstLabelLayer,
+    );
+
+    map.on("mouseenter", "ward-entities-dots", () => {
+      map.getCanvas().style.cursor = "pointer";
+    });
+
+    map.on("mousemove", "ward-entities-dots", (e) => {
+      const name = e.features?.[0]?.properties?.name as string | undefined;
+      if (name) showHoverName(e.lngLat, name);
+    });
+
+    map.on("mouseleave", "ward-entities-dots", () => {
+      map.getCanvas().style.cursor = "";
+      hideHoverName();
+    });
+
+    map.on("click", "ward-entities-dots", (e) => {
+      const props = (e.features?.[0]?.properties ?? {}) as Record<string, unknown>;
+      const osmId = String(props.osm_id ?? "");
+      setSelectedEntity({
+        osmId,
+        osmType: String(props.osm_type ?? ""),
+        category: String(props.category ?? "unknown"),
+        name: String(props.name ?? "Unnamed"),
+        wardNo: String(props.ward_no ?? ""),
+        wardName: String(props.ward_name ?? ""),
+        address: props.address ? String(props.address) : null,
+      });
+      if (map.getLayer("ward-entities-selected")) {
+        map.setFilter("ward-entities-selected", ["==", ["to-string", ["get", "osm_id"]], osmId]);
+      }
       e.preventDefault();
     });
 
@@ -3244,6 +3445,20 @@ useEffect(() => {
     map.setLayoutProperty("population-heatmap", "visibility", vis);
   }
 }, [showHeatmap, mapLoaded]);
+
+// ── ward entities visibility toggle
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  const vis = showEntitiesLayer ? "visible" : "none";
+  for (const layerId of ["ward-entities-dots", "ward-entities-selected"]) {
+    if (map.getLayer(layerId)) map.setLayoutProperty(layerId, "visibility", vis);
+  }
+}, [showEntitiesLayer, mapLoaded]);
+
+useEffect(() => {
+  if (!showEntitiesLayer) setSelectedEntity(null);
+}, [showEntitiesLayer]);
 
 // ── per-route visibility toggle
 useEffect(() => {
@@ -4250,6 +4465,27 @@ return (
         </div>
         {/* scrollable content */}
         <div className="flex-1 min-h-0 overflow-y-auto px-4 pb-4">
+          <div className="mb-2">
+            <div className="mb-1 flex items-center gap-1">
+              <span className="flex-1 text-left text-xs font-semibold uppercase tracking-wide text-stone-500">Ward Entities</span>
+              <button
+                title={showEntitiesLayer ? "Hide entities" : "Show entities"}
+                onClick={() => setShowEntitiesLayer((v) => !v)}
+                className="p-0.5 text-stone-400 transition-colors hover:text-stone-700"
+              >
+                {showEntitiesLayer ? (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+                  </svg>
+                )}
+              </button>
+            </div>
+          </div>
+
           {/* ── Lines sections: grouped by type, custom lines merged in */}
           {(
             [
@@ -4522,6 +4758,45 @@ return (
           popRawData={popRawData}
           onClose={() => setFocusedNeighbourhood(null)}
         />
+      </div>
+    )}
+
+    {selectedEntity && (
+      <div className="absolute bottom-6 right-6 pointer-events-auto z-20">
+        <div className="w-72 overflow-hidden rounded-2xl bg-white shadow-sm" style={{ border: "0.93px solid #BEB7B4" }}>
+          <div className="relative bg-stone-50 px-4 py-3">
+            <h2 className="pr-8 text-lg font-semibold text-stone-800">{selectedEntity.name}</h2>
+            <button
+              onClick={() => setSelectedEntity(null)}
+              className="absolute top-3 right-3 flex h-7 w-7 items-center justify-center rounded-full bg-white text-stone-500 hover:text-stone-800"
+            >
+              ✕
+            </button>
+          </div>
+
+          <div className="space-y-2.5 px-5 pt-4 pb-5">
+            <div className="flex justify-between text-sm">
+              <span className="text-stone-500">Category</span>
+              <span className="font-semibold text-stone-800">{selectedEntity.category}</span>
+            </div>
+            <div className="flex justify-between text-sm">
+              <span className="text-stone-500">Ward</span>
+              <span className="font-semibold text-stone-800">
+                {selectedEntity.wardName}{selectedEntity.wardNo ? ` (${selectedEntity.wardNo})` : ""}
+              </span>
+            </div>
+            {selectedEntity.address && (
+              <div className="text-sm">
+                <p className="text-stone-500">Address</p>
+                <p className="font-medium text-stone-800">{selectedEntity.address}</p>
+              </div>
+            )}
+            <div className="flex justify-between text-xs text-stone-500">
+              <span>OSM</span>
+              <span>{selectedEntity.osmType}:{selectedEntity.osmId}</span>
+            </div>
+          </div>
+        </div>
       </div>
     )}
 
