@@ -1,0 +1,1 @@
+docker compose --profile web-backend up -d --build
