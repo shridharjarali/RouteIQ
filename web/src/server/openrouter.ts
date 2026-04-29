@@ -21,7 +21,7 @@ const MODEL_FROM_ENV = process.env.MODEL?.trim();
 export const DEFAULT_OPENROUTER_MODEL =
   MODEL_FROM_ENV && MODEL_FROM_ENV.length > 0
     ? MODEL_FROM_ENV
-    : "arcee-ai/trinity-large-preview:free";
+    : "nvidia/nemotron-3-super-120b-a12b:free";
 
 function createId() {
   return typeof crypto !== "undefined" && "randomUUID" in crypto
