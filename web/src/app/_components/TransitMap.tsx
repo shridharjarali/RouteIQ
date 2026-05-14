@@ -857,6 +857,8 @@ export function TransitMap() {
   const [showPedestrianPathways, setShowPedestrianPathways] = useState(false);
   const [metroLinesGeoJSON, setMetroLinesGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
   const [metroStationsGeoJSON, setMetroStationsGeoJSON] = useState<GeoJSON.FeatureCollection<GeoJSON.Point> | null>(null);
+  const [terribleAccessGeoJSON, setTerribleAccessGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [showTerribleAccess, setShowTerribleAccess] = useState(true);
   const [archiveBusRoutes, setArchiveBusRoutes] = useState<Route[]>([]);
   const [archiveBusLineFeatures, setArchiveBusLineFeatures] = useState<GeoJSON.Feature<GeoJSON.LineString>[]>([]);
   const [archiveBusStopFeatures, setArchiveBusStopFeatures] = useState<GeoJSON.Feature<GeoJSON.Point>[]>([]);
@@ -1105,6 +1107,7 @@ export function TransitMap() {
   const didDragStopRef = useRef(false); // suppresses click after a drag
   const stationPopupRef = useRef<typeof stationPopup>(null);
   const hoverNamePopupRef = useRef<mapboxgl.Popup | null>(null);
+  const terribleAccessPopupRef = useRef<mapboxgl.Popup | null>(null);
   const shimmerRafRef = useRef<number | null>(null);
   const toolAnimRafsRef = useRef<Map<string, number>>(new Map());
   const toolAnimTimeoutsRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(new Map());
@@ -1296,6 +1299,8 @@ export function TransitMap() {
     setImperial(get("t_imperial"));
     setShowCoverageZones(get("t_showCoverageZones"));
     setShowServiceHeatmap(get("t_showServiceHeatmap"));
+    const terribleStored = localStorage.getItem("t_showTerribleAccess");
+    setShowTerribleAccess(terribleStored === null ? true : terribleStored === "1");
     const storedDark = localStorage.getItem("darkMode");
     if (storedDark !== null) {
       setDarkMode(storedDark === "1");
@@ -1323,6 +1328,7 @@ export function TransitMap() {
   useEffect(() => { localStorage.setItem("t_imperial", imperial ? "1" : "0"); }, [imperial]);
   useEffect(() => { localStorage.setItem("t_showCoverageZones", showCoverageZones ? "1" : "0"); }, [showCoverageZones]);
   useEffect(() => { localStorage.setItem("t_showServiceHeatmap", showServiceHeatmap ? "1" : "0"); }, [showServiceHeatmap]);
+  useEffect(() => { localStorage.setItem("t_showTerribleAccess", showTerribleAccess ? "1" : "0"); }, [showTerribleAccess]);
 
   // Simulation — dim inactive routes on map
   useEffect(() => {
@@ -2463,6 +2469,84 @@ useEffect(() => {
   }
 }, [entitiesGeoJSON, mapLoaded, selectedEntity?.osmId]);
 
+// ── render terrible access buffers
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !terribleAccessGeoJSON) return;
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  if (!map.getSource("terrible-access")) {
+    map.addSource("terrible-access", {
+      type: "geojson",
+      data: terribleAccessGeoJSON,
+    });
+  } else {
+    (map.getSource("terrible-access") as mapboxgl.GeoJSONSource).setData(terribleAccessGeoJSON);
+  }
+
+  if (!map.getLayer("terrible-access-fill")) {
+    map.addLayer(
+      {
+        id: "terrible-access-fill",
+        type: "fill",
+        source: "terrible-access",
+        layout: {
+          visibility: showTerribleAccess ? "visible" : "none",
+        },
+        paint: {
+          "fill-color": [
+            "interpolate",
+            ["linear"],
+            ["coalesce", ["get", "boosted_score"], ["get", "base_score"], 0],
+            0, "rgba(34, 197, 94, 0.2)",
+            25, "rgba(132, 204, 22, 0.28)",
+            50, "rgba(250, 204, 21, 0.36)",
+            75, "rgba(249, 115, 22, 0.5)",
+            100, "rgba(239, 68, 68, 0.68)",
+          ] as unknown as string,
+          "fill-opacity": 1,
+        },
+      },
+      firstLabelLayer,
+    );
+  } else {
+    map.setPaintProperty("terrible-access-fill", "fill-color", [
+      "interpolate",
+      ["linear"],
+      ["coalesce", ["get", "boosted_score"], ["get", "base_score"], 0],
+      0, "rgba(34, 197, 94, 0.2)",
+      25, "rgba(132, 204, 22, 0.28)",
+      50, "rgba(250, 204, 21, 0.36)",
+      75, "rgba(249, 115, 22, 0.5)",
+      100, "rgba(239, 68, 68, 0.68)",
+    ] as unknown as string);
+    map.setLayoutProperty("terrible-access-fill", "visibility", showTerribleAccess ? "visible" : "none");
+  }
+
+  if (!map.getLayer("terrible-access-outline")) {
+    map.addLayer(
+      {
+        id: "terrible-access-outline",
+        type: "line",
+        source: "terrible-access",
+        layout: {
+          visibility: showTerribleAccess ? "visible" : "none",
+        },
+        paint: {
+          "line-color": "rgba(220, 38, 38, 0.55)",
+          "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.6, 14, 1.4] as unknown as number,
+        },
+      },
+      firstLabelLayer,
+    );
+  } else {
+    map.setLayoutProperty("terrible-access-outline", "visibility", showTerribleAccess ? "visible" : "none");
+  }
+}, [darkMode, mapLoaded, terribleAccessGeoJSON, showTerribleAccess]);
+
 useEffect(() => {
   const map = mapRef.current;
   if (!map || !mapLoaded || !map.getLayer("ward-entities-selected")) return;
@@ -2505,6 +2589,25 @@ useEffect(() => {
       }
     })
     .catch((err) => console.error("Failed to load metro lines GeoJSON:", err));
+  return () => { cancelled = true; };
+}, []);
+
+// ── fetch terrible access buffer polygons
+useEffect(() => {
+  let cancelled = false;
+  fetch("/terrible_access_buffers.geojson")
+    .then((res) => res.json())
+    .then((fc: GeoJSON.FeatureCollection) => {
+      if (cancelled) return;
+      setTerribleAccessGeoJSON(fc);
+
+      const map = mapRef.current;
+      if (map) {
+        const src = map.getSource("terrible-access") as mapboxgl.GeoJSONSource | undefined;
+        if (src) src.setData(fc);
+      }
+    })
+    .catch((err) => console.error("Failed to load terrible_access_buffers.geojson:", err));
   return () => { cancelled = true; };
 }, []);
 
@@ -2920,6 +3023,62 @@ useEffect(() => {
       if (map.getLayer("ward-entities-selected")) {
         map.setFilter("ward-entities-selected", ["==", ["to-string", ["get", "osm_id"]], osmId]);
       }
+      e.preventDefault();
+    });
+
+    map.on("mouseenter", "terrible-access-fill", () => {
+      map.getCanvas().style.cursor = "pointer";
+    });
+
+    map.on("mouseleave", "terrible-access-fill", () => {
+      map.getCanvas().style.cursor = "";
+    });
+
+    map.on("click", "terrible-access-fill", (e) => {
+      const feature = e.features?.[0];
+      if (!feature) return;
+
+      const props = (feature.properties ?? {}) as Record<string, unknown>;
+      const stationName = String(props.station_name ?? props.station_id ?? "Station");
+      const stationId = String(props.station_id ?? "");
+      const baseScore = Number(props.base_score ?? 0);
+      const boostedScore = Number(props.boosted_score ?? baseScore);
+      const population = Number(props.population ?? 0);
+      const segmentCount = Number(props.segment_count ?? 0);
+      const totalLengthKm = Number(props.total_length_km ?? 0);
+      const popNorm = Number(props.population_norm ?? 0);
+
+      const html = `
+        <div style="min-width:220px">
+          <div style="font-weight:600; color:#111827; margin-bottom:6px;">${stationName}</div>
+          <div style="font-size:12px; color:#6b7280; margin-bottom:8px;">${stationId}</div>
+          <div style="font-size:12px; color:#111827; display:flex; justify-content:space-between;">
+            <span>Score</span><span style="font-weight:600;">${boostedScore.toFixed(1)}</span>
+          </div>
+          <div style="font-size:11px; color:#6b7280; margin-bottom:6px;">Base: ${baseScore.toFixed(1)}</div>
+          <div style="font-size:11px; color:#6b7280;">Road segments: ${segmentCount}</div>
+          <div style="font-size:11px; color:#6b7280;">Road length: ${totalLengthKm.toFixed(2)} km</div>
+          <div style="font-size:11px; color:#6b7280;">Population: ${population.toFixed(0)} (norm ${popNorm.toFixed(2)})</div>
+          <div style="font-size:11px; color:#111827; margin-top:8px; line-height:1.35;">
+            Scored from OSM road tags around the station: sidewalks, cycleways,
+            speed, lanes, lighting, and surface quality.
+          </div>
+        </div>
+      `;
+
+      if (!terribleAccessPopupRef.current) {
+        terribleAccessPopupRef.current = new mapboxgl.Popup({
+          closeButton: true,
+          closeOnClick: true,
+          maxWidth: "280px",
+        });
+      }
+
+      terribleAccessPopupRef.current
+        .setLngLat(e.lngLat)
+        .setHTML(html)
+        .addTo(map);
+
       e.preventDefault();
     });
 
@@ -5610,6 +5769,7 @@ return (
               {([
                 ["Coverage zones", showCoverageZones, () => setShowCoverageZones((v) => !v), "sky"] as const,
                 ["Service heatmap", showServiceHeatmap, () => setShowServiceHeatmap((v) => !v), "orange"] as const,
+                ["Terrible access zones", showTerribleAccess, () => setShowTerribleAccess((v) => !v), "rose"] as const,
                 // ["Live vehicles", showLiveVehicles, () => setShowLiveVehicles((v) => !v), "emerald"] as const,
                 ["Catchment circles", showCatchment, () => setShowCatchment((v) => !v), "emerald"] as const,
                 ["Disruption zones", showDisruption, () => setShowDisruption((v) => !v), "rose"] as const,
