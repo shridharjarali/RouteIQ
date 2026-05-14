@@ -14,6 +14,7 @@ import {
   type Route,
 } from "~/app/map/transit-data";
 import { routeToGeoJSON, stopsToGeoJSON, geomBBox, portalsToGeoJSON, undergroundToGeoJSON, snapToShape } from "./map/geo";
+import { applyPathLayerVisibility } from "~/lib/mapbox-path-layers";
 import { NeighbourhoodPanel } from "./map/NeighbourhoodPanel";
 import { RoutePanel } from "./map/RoutePanel";
 import { GeneratedRoutePanel } from "./map/GeneratedRoutePanel";
@@ -48,6 +49,12 @@ type SelectedEntity = {
 };
 
 const TOKEN = process.env.NEXT_PUBLIC_MAPBOX_TOKEN ?? "";
+
+/** Public Mapbox tokens start with `pk.`; placeholders like `REPLACE_WITH_…` must fail this check. */
+function isUsableMapboxPublicToken(t: string): boolean {
+  return t.startsWith("pk.") && t.length >= 50;
+}
+
 const BANGALORE: [number, number] = [77.5946, 12.9716];
 const BENGALURU_CENTER: [number, number] = BANGALORE;
 
@@ -841,10 +848,13 @@ export function TransitMap() {
   const [isBirdsEye, setIsBirdsEye] = useState(false);
   const [popLoading, setPopLoading] = useState(true);
   const [mapLoaded, setMapLoaded] = useState(false);
+  const [mapboxError, setMapboxError] = useState<string | null>(null);
   const [populationGeoJSON, setPopulationGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
   const [entitiesGeoJSON, setEntitiesGeoJSON] = useState<GeoJSON.FeatureCollection<GeoJSON.Point, EntityFeatureProps> | null>(null);
   const [selectedEntity, setSelectedEntity] = useState<SelectedEntity | null>(null);
   const [showEntitiesLayer, setShowEntitiesLayer] = useState(true);
+  const [showCyclingInfrastructure, setShowCyclingInfrastructure] = useState(false);
+  const [showPedestrianPathways, setShowPedestrianPathways] = useState(false);
   const [metroLinesGeoJSON, setMetroLinesGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
   const [metroStationsGeoJSON, setMetroStationsGeoJSON] = useState<GeoJSON.FeatureCollection<GeoJSON.Point> | null>(null);
   const [archiveBusRoutes, setArchiveBusRoutes] = useState<Route[]>([]);
@@ -881,16 +891,8 @@ export function TransitMap() {
   const [showFeedback, setShowFeedback] = useState(false);
   const [showResetConfirm, setShowResetConfirm] = useState(false);
   const [imperial, setImperial] = useState(false);
-  const [darkMode, setDarkMode] = useState<boolean>(() => {
-    if (typeof window === "undefined") return false;
-    const stored = localStorage.getItem("darkMode");
-    return stored !== null ? stored === "1" : window.matchMedia("(prefers-color-scheme: dark)").matches;
-  });
-  const [mapStyleMode, setMapStyleMode] = useState<"streets" | "dark" | "satellite" | "satellite-streets">(() => {
-    if (typeof window === "undefined") return "streets";
-    const s = localStorage.getItem("mapStyleMode");
-    return (s as "streets" | "dark" | "satellite" | "satellite-streets") ?? "streets";
-  });
+  const [darkMode, setDarkMode] = useState(false);
+  const [mapStyleMode, setMapStyleMode] = useState<"streets" | "dark" | "satellite" | "satellite-streets">("streets");
   const [showStylePicker, setShowStylePicker] = useState(false);
   const [highContrast, setHighContrast] = useState(false);
   const [validationResult, setValidationResult] = useState<{
@@ -1252,7 +1254,7 @@ export function TransitMap() {
     const style = getMapboxStyle(mapStyleMode);
     setMapLoaded(false);
     map.setStyle(style);
-    map.once("style.load", () => setMapLoaded(true));
+    map.once("style.load", () => requestAnimationFrame(() => setMapLoaded(true)));
     localStorage.setItem("mapStyleMode", mapStyleMode);
     // Keep darkMode in sync so UI classes stay correct
     setDarkMode(mapStyleMode === "dark");
@@ -1287,17 +1289,35 @@ export function TransitMap() {
   useEffect(() => {
     const get = (k: string) => localStorage.getItem(k) === "1";
     setShowHeatmap(get("t_showHeatmap"));
+    setShowCyclingInfrastructure(get("t_showCycling"));
+    setShowPedestrianPathways(get("t_showPedestrian"));
     setAdvancedMode(get("t_advancedMode"));
     setExperimentalFeatures(get("t_experimentalFeatures"));
     setImperial(get("t_imperial"));
     setShowCoverageZones(get("t_showCoverageZones"));
     setShowServiceHeatmap(get("t_showServiceHeatmap"));
-    // darkMode is already initialized from localStorage via useState initializer
+    const storedDark = localStorage.getItem("darkMode");
+    if (storedDark !== null) {
+      setDarkMode(storedDark === "1");
+    } else {
+      setDarkMode(window.matchMedia("(prefers-color-scheme: dark)").matches);
+    }
+    const storedMapStyle = localStorage.getItem("mapStyleMode");
+    if (
+      storedMapStyle === "streets" ||
+      storedMapStyle === "dark" ||
+      storedMapStyle === "satellite" ||
+      storedMapStyle === "satellite-streets"
+    ) {
+      setMapStyleMode(storedMapStyle);
+    }
     setHighContrast(get("highContrast"));
   }, []);
 
   // Persist toggles to localStorage
   useEffect(() => { localStorage.setItem("t_showHeatmap", showHeatmap ? "1" : "0"); }, [showHeatmap]);
+  useEffect(() => { localStorage.setItem("t_showCycling", showCyclingInfrastructure ? "1" : "0"); }, [showCyclingInfrastructure]);
+  useEffect(() => { localStorage.setItem("t_showPedestrian", showPedestrianPathways ? "1" : "0"); }, [showPedestrianPathways]);
   useEffect(() => { localStorage.setItem("t_experimentalFeatures", experimentalFeatures ? "1" : "0"); }, [experimentalFeatures]);
   useEffect(() => { localStorage.setItem("t_advancedMode", advancedMode ? "1" : "0"); }, [advancedMode]);
   useEffect(() => { localStorage.setItem("t_imperial", imperial ? "1" : "0"); }, [imperial]);
@@ -2320,9 +2340,8 @@ useEffect(() => {
   const geoJSON = neighbourhoodsGeoJSONRef.current;
   if (!map || !mapLoaded || !geoJSON) return;
 
-  const firstLabelLayer = map.getStyle()?.layers?.find(
-    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
-  )?.id;
+  let firstLabelLayer: string | undefined;
+  try { firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id; } catch { /* style not settled yet; layer added at top */ }
 
   if (!map.getSource("neighbourhoods")) {
     map.addSource("neighbourhoods", {
@@ -2382,9 +2401,8 @@ useEffect(() => {
   const map = mapRef.current;
   if (!map || !mapLoaded || !entitiesGeoJSON) return;
 
-  const firstLabelLayer = map.getStyle()?.layers?.find(
-    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
-  )?.id;
+  let firstLabelLayer: string | undefined;
+  try { firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id; } catch { /* style not settled yet; layer added at top */ }
 
   if (!map.getSource("ward-entities")) {
     map.addSource("ward-entities", {
@@ -2600,15 +2618,8 @@ useEffect(() => {
   const map = new mapboxgl.Map({
     container: containerRef.current,
     attributionControl: false,
-    style: (() => {
-      const s = localStorage.getItem("mapStyleMode") as "streets" | "dark" | "satellite" | "satellite-streets" | null;
-      switch (s) {
-        case "dark": return "mapbox://styles/mapbox/dark-v11";
-        case "satellite": return "mapbox://styles/mapbox/satellite-v9";
-        case "satellite-streets": return "mapbox://styles/mapbox/satellite-streets-v12";
-        default: return "mapbox://styles/mapbox/streets-v12";
-      }
-    })(),
+    // Must match initial `mapStyleMode` state ("streets") so SSR + first client paint agree; persisted style is applied via `setMapStyleMode` + the mapStyleMode effect after mount.
+    style: "mapbox://styles/mapbox/streets-v12",
     center: BANGALORE,
     zoom: 11.5,
     pitch: 40,
@@ -2641,6 +2652,12 @@ useEffect(() => {
   };
 
   mapRef.current = map;
+
+  const onMapboxError = (e: mapboxgl.ErrorEvent) => {
+    const msg = e.error?.message ?? String(e.error ?? "Mapbox GL error");
+    setMapboxError(msg);
+  };
+  map.on("error", onMapboxError);
 
   const draw = new MapboxDraw({
     displayControlsDefault: false,
@@ -3160,7 +3177,7 @@ useEffect(() => {
         return;
       }
 
-      const stopLayers = (map.getStyle()?.layers ?? [])
+      const stopLayers = (map.isStyleLoaded() ? (map.getStyle()?.layers ?? []) : [])
         .filter((l) => l.id.startsWith("stops-dot-"))
         .map((l) => l.id);
       const hitStop = stopLayers.length > 0 && map.queryRenderedFeatures(e.point, { layers: stopLayers }).length > 0;
@@ -3235,7 +3252,7 @@ useEffect(() => {
         setRoutes((prev) => applyGoShapes(prev));
       })
       .catch((e) => console.warn("[go-shapes] pre-load failed", e))
-      .finally(() => setMapLoaded(true));
+      .finally(() => requestAnimationFrame(() => setMapLoaded(true)));
   });
 
   // Escape cancels an in-progress boundary draw
@@ -3295,6 +3312,7 @@ useEffect(() => {
     document.removeEventListener("keydown", onKeyDown);
     hoverNamePopupRef.current?.remove();
     hoverNamePopupRef.current = null;
+    map.off("error", onMapboxError);
     map.remove();
     mapRef.current = null;
   };
@@ -3304,7 +3322,9 @@ useEffect(() => {
 useEffect(() => {
   const map = mapRef.current;
   if (!map || !mapLoaded || !populationGeoJSON) return;
-  const firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id;
+
+  let firstLabelLayer: string | undefined;
+  try { firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id; } catch { /* style not settled yet; layer added at top */ }
   if (!map.getSource("population")) {
     map.addSource("population", { type: "geojson", data: populationGeoJSON });
     map.addLayer({ id: "population-heatmap", type: "heatmap", source: "population", paint: { "heatmap-weight": ["interpolate", ["linear"], ["get", "weight"], 0, 0, 1, 1], "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 10, 1, 15, 3], "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 10, 15, 13, 35, 16, 75], "heatmap-color": ["interpolate", ["linear"], ["heatmap-density"], 0, "rgba(0, 255, 0, 0)", 0.2, "rgba(0, 255, 0, 0.8)", 0.4, "rgba(255, 255, 0, 0.8)", 0.6, "rgba(255, 140, 0, 0.8)", 0.8, "rgba(255, 0, 0, 0.8)", 1, "rgba(139, 0, 0, 0.8)"], "heatmap-opacity": ["interpolate", ["linear"], ["zoom"], 9, 0, 10, 0.8, 18, 0.8] } }, firstLabelLayer);
@@ -3325,9 +3345,8 @@ useEffect(() => {
     return;
   }
 
-  const firstLabelLayer = map.getStyle()?.layers?.find(
-    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
-  )?.id;
+  let firstLabelLayer: string | undefined;
+  try { firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id; } catch { /* style not settled yet; layer added at top */ }
 
   if (!map.getSource("imported-metro-stations")) {
     map.addSource("imported-metro-stations", {
@@ -3388,9 +3407,8 @@ useEffect(() => {
     return;
   }
 
-  const firstLabelLayer = map.getStyle()?.layers?.find(
-    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
-  )?.id;
+  let firstLabelLayer: string | undefined;
+  try { firstLabelLayer = map.getStyle()?.layers?.find((l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"])?.id; } catch { /* style not settled yet; layer added at top */ }
 
   if (!map.getSource("imported-metro-lines")) {
     map.addSource("imported-metro-lines", {
@@ -3459,6 +3477,16 @@ useEffect(() => {
 useEffect(() => {
   if (!showEntitiesLayer) setSelectedEntity(null);
 }, [showEntitiesLayer]);
+
+// ── cycling & pedestrian path layer visibility toggle
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+  applyPathLayerVisibility(map, mapStyleMode, {
+    cycling: showCyclingInfrastructure,
+    pedestrian: showPedestrianPathways,
+  });
+}, [showCyclingInfrastructure, showPedestrianPathways, mapLoaded, mapStyleMode]);
 
 // ── per-route visibility toggle
 useEffect(() => {
@@ -4271,19 +4299,21 @@ useEffect(() => {
   };
 }, [addStationToLine, mapLoaded]);
 
-if (!TOKEN) {
+if (!isUsableMapboxPublicToken(TOKEN)) {
   return (
-    <div className="flex h-full w-full items-center justify-center bg-stone-100">
-      <p className="text-center">
-        <span className="block text-base font-semibold text-red-500">Mapbox token missing</span>
-        <span className="mt-1 block text-sm text-stone-500">
-          Set{" "}
-          <code className="rounded bg-stone-200 px-1 text-stone-700">
-            NEXT_PUBLIC_MAPBOX_TOKEN
-          </code>{" "}
-          in <code className="rounded bg-stone-200 px-1 text-stone-700">.env</code>
-        </span>
-      </p>
+    <div className="flex h-full w-full items-center justify-center bg-stone-100 px-6">
+      <div className="max-w-md text-center">
+        <p className="text-base font-semibold text-red-600">Mapbox token missing or invalid</p>
+        <p className="mt-2 text-sm text-stone-600">
+          Add a real <strong>public</strong> token (starts with <code className="rounded bg-stone-200 px-1">pk.</code>) to{" "}
+          <code className="rounded bg-stone-200 px-1 text-stone-800">web/.env.local</code> as{" "}
+          <code className="rounded bg-stone-200 px-1 text-stone-800">NEXT_PUBLIC_MAPBOX_TOKEN</code>, then restart{" "}
+          <code className="rounded bg-stone-200 px-1">npm run dev</code>.
+        </p>
+        <p className="mt-3 text-xs text-stone-500">
+          In Mapbox Studio, allow <code className="rounded bg-stone-100 px-1">http://localhost:3000</code> on the token if you use URL restrictions.
+        </p>
+      </div>
     </div>
   );
 }
@@ -4427,7 +4457,19 @@ function confirmImport(file: File, merge: boolean) {
 
 return (
   <div className="relative h-full w-full">
-    <div ref={containerRef} className="h-full w-full" />
+    <div ref={containerRef} className="relative z-0 min-h-0 h-full w-full [&_.mapboxgl-canvas]:block" />
+
+    {mapboxError && (
+      <div className="pointer-events-none absolute inset-x-0 bottom-24 z-40 flex justify-center px-4">
+        <div className="pointer-events-auto max-w-lg rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-left text-sm text-red-900 shadow-lg">
+          <p className="font-semibold">Map tiles failed to load</p>
+          <p className="mt-1 break-words text-red-800/95">{mapboxError}</p>
+          <p className="mt-2 text-xs text-red-800/80">
+            Confirm <code className="rounded bg-red-100/80 px-1">NEXT_PUBLIC_MAPBOX_TOKEN</code> is valid, and in Mapbox allow this origin if restricted. Restart the dev server after changing env.
+          </p>
+        </div>
+      </div>
+    )}
 
     {/* Lines toggle — left side only */}
     <div className="absolute top-6 left-6 z-30 pointer-events-auto">
@@ -4634,6 +4676,62 @@ return (
               </div>
             );
           })}
+
+          {/* ── Cycling section */}
+          <div className="mb-2">
+            <div className="flex items-center gap-1 mb-1">
+              <span className="flex items-center gap-1 flex-1 text-left">
+                <span
+                  className="inline-block h-2 w-4 shrink-0 rounded-full"
+                  style={{ background: "#22c55e" }}
+                />
+                <span className="text-xs font-semibold text-stone-500 uppercase tracking-wide">Cycling</span>
+              </span>
+              <button
+                title={showCyclingInfrastructure ? "Hide cycling paths" : "Show cycling paths"}
+                onClick={() => setShowCyclingInfrastructure((v) => !v)}
+                className="p-0.5 text-stone-400 hover:text-stone-700 transition-colors"
+              >
+                {showCyclingInfrastructure ? (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+                  </svg>
+                )}
+              </button>
+            </div>
+          </div>
+
+          {/* ── Pedestrian Pathways section */}
+          <div className="mb-2">
+            <div className="flex items-center gap-1 mb-1">
+              <span className="flex items-center gap-1 flex-1 text-left">
+                <span
+                  className="inline-block h-2 w-4 shrink-0 rounded-full"
+                  style={{ background: "#f59e0b" }}
+                />
+                <span className="text-xs font-semibold text-stone-500 uppercase tracking-wide">Pedestrian</span>
+              </span>
+              <button
+                title={showPedestrianPathways ? "Hide pedestrian paths" : "Show pedestrian paths"}
+                onClick={() => setShowPedestrianPathways((v) => !v)}
+                className="p-0.5 text-stone-400 hover:text-stone-700 transition-colors"
+              >
+                {showPedestrianPathways ? (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+                  </svg>
+                )}
+              </button>
+            </div>
+          </div>
 
           {generatedRoute && (
             <div className="mt-1 border-t border-stone-100 pt-2">

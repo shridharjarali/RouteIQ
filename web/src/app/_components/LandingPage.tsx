@@ -17,7 +17,6 @@ function GreatCircleOrbit({ color, normal, speed, phases, r = 6.01 }: {
   phases: number[];
   r?: number;
 }) {
-	console.log("logging the great circle")
   const R = r;
 
   // Two orthonormal basis vectors spanning the orbit plane
@@ -186,22 +185,23 @@ export default function LandingPage() {
   const router = useRouter();
   const [ready, setReady] = useState(false);
   const [visible, setVisible] = useState(false);
-  const stars = useMemo(
-    () =>
-      Array.from({ length: 170 }, (_, i) => ({
-        id: i,
-        top: `${Math.random() * 100}%`,
-        left: `${Math.random() * 100}%`,
-        size: Math.random() > 0.8 ? 2 : 1,
-        opacity: 0.65 + Math.random() * 0.35,
-        duration: 0.9 + Math.random() * 2.1,
-        delay: Math.random() * 2.5,
-      })),
-    [],
-  );
+  const stars = useMemo(() => {
+    const u01 = (i: number, salt: number) => {
+      const x = Math.sin(i * 12.9898 + salt * 78.233) * 43758.5453;
+      return x - Math.floor(x);
+    };
+    return Array.from({ length: 170 }, (_, i) => ({
+      id: i,
+      top: `${u01(i, 1) * 100}%`,
+      left: `${u01(i, 2) * 100}%`,
+      size: u01(i, 3) > 0.8 ? 2 : 1,
+      opacity: 0.65 + u01(i, 4) * 0.35,
+      duration: 0.9 + u01(i, 5) * 2.1,
+      delay: u01(i, 6) * 2.5,
+    }));
+  }, []);
 
   useEffect(() => {
-  console.log("Setting ready")
     setReady(true);
     const t = setTimeout(() => setVisible(true), 60);
     // Prefetch map page JS bundle + heavy data assets

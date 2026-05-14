@@ -1,7 +1,11 @@
 import type { NextRequest } from "next/server";
+import { NextResponse } from "next/server";
 import { auth0 } from "~/lib/auth0";
 
 export async function middleware(request: NextRequest) {
+  if (process.env.SKIP_AUTH_MIDDLEWARE === "true") {
+    return NextResponse.next();
+  }
   return await auth0.middleware(request);
 }
 
