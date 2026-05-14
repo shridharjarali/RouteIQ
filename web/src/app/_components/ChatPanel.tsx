@@ -204,6 +204,27 @@ function fmtTime(d: Date): string {
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
 }
 
+function haversineKm(a: [number, number], b: [number, number]): number {
+  const R = 6371;
+  const dLat = ((b[1] - a[1]) * Math.PI) / 180;
+  const dLon = ((b[0] - a[0]) * Math.PI) / 180;
+  const lat1 = (a[1] * Math.PI) / 180;
+  const lat2 = (b[1] * Math.PI) / 180;
+  const sinLat = Math.sin(dLat / 2);
+  const sinLon = Math.sin(dLon / 2);
+  const h = sinLat * sinLat + Math.cos(lat1) * Math.cos(lat2) * sinLon * sinLon;
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(h)));
+}
+
+function routeLengthKm(stops: { coords: [number, number] }[]): number {
+  if (stops.length < 2) return 0;
+  let total = 0;
+  for (let i = 1; i < stops.length; i++) {
+    total += haversineKm(stops[i - 1]!.coords, stops[i]!.coords);
+  }
+  return total;
+}
+
 // ── Full-report blob ──────────────────────────────────────────────────────────
 
 function openFullReport(
@@ -244,6 +265,25 @@ function openFullReport(
       ? `Context alignment with ${neighbourhoods.length} selected neighbourhood${neighbourhoods.length === 1 ? "" : "s"}.`
       : "Route planning remained flexible for future area targeting.",
   ];
+  const routeLenKm = finalRoute ? routeLengthKm(finalRoute.stops) : 0;
+  const avgSpacingKm = finalRoute && finalRoute.stops.length > 1
+    ? routeLenKm / (finalRoute.stops.length - 1)
+    : 0;
+  const avgTripKm = routeLenKm > 0 ? routeLenKm * 0.55 : 0;
+  const kgSavedPerPkm = 0.09;
+  const annualTonsPer10kRiders = avgTripKm > 0
+    ? Math.round((10_000 * avgTripKm * 365 * kgSavedPerPkm) / 1000)
+    : 0;
+  const sustainabilityBullets = finalRoute
+    ? [
+      `Route length is ~${routeLenKm.toFixed(1)} km with average station spacing ~${Math.round(avgSpacingKm * 1000)} m, concentrating demand on a single spine instead of parallel car trips.`,
+      `Estimated CO2 savings per 10k daily riders: ~${annualTonsPer10kRiders} t/yr (avg trip ~${avgTripKm.toFixed(1)} km, savings ~0.09 kg CO2 per passenger-km vs car).`,
+      "Fewer stop-and-go vehicle kilometers along the corridor reduces local NOx/PM exposure near stations.",
+    ]
+    : [
+      "Future route scenarios can be compared on carbon and air quality impact.",
+      "Shifting trips to high-capacity transit reduces per-capita emissions.",
+    ];
 
   const agentHTML = allAgents.map((name) => {
     const s = agentStates[name]!;
@@ -269,6 +309,7 @@ function openFullReport(
   const stationChips = stations.map((s) => `<span class="chip">${escapeHtml(s)}</span>`).join("");
   const solutionItems = solutionBullets.map((item) => `<li>${escapeHtml(item)}</li>`).join("");
   const benefitItems = benefitBullets.map((item) => `<li>${escapeHtml(item)}</li>`).join("");
+  const sustainabilityItems = sustainabilityBullets.map((item) => `<li>${escapeHtml(item)}</li>`).join("");
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -439,7 +480,7 @@ function openFullReport(
       el.innerHTML = marked.parse(decodeURIComponent(el.getAttribute('data-md') || ''), { gfm: true, breaks: true });
     });
 
-    const sections = ['the-challenge', 'the-solution', 'the-benefits'];
+    const sections = ['the-challenge', 'the-solution', 'the-benefits', 'the-sustainability'];
     const links = sections.reduce(function(acc, id) {
       const el = document.getElementById('toc-' + id);
       if (el) acc[id] = el;
@@ -483,6 +524,7 @@ function openFullReport(
         <button id="toc-the-challenge" type="button">The Challenge</button>
         <button id="toc-the-solution" type="button">The Solution</button>
         <button id="toc-the-benefits" type="button">The Benefits</button>
+        <button id="toc-the-sustainability" type="button">Sustainability Impact</button>
       </nav>
     </aside>
 
@@ -512,6 +554,12 @@ function openFullReport(
         <h2>The Benefits</h2>
         <p class="lead">This final report captures what was decided, why it was chosen, and how each council voice influenced the recommendation.</p>
         <ul class="points">${benefitItems}</ul>
+      </section>
+
+      <section id="the-sustainability">
+        <h2>Sustainability Impact</h2>
+        <p class="lead">The proposed corridor prioritizes lower-emission mobility and cleaner air outcomes.</p>
+        <ul class="points">${sustainabilityItems}</ul>
       </section>
     </main>
   </div>
