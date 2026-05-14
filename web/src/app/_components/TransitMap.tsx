@@ -853,6 +853,7 @@ export function TransitMap() {
   const [showSewerageLines, setShowSewerageLines] = useState(false);
   const [showCyclingLayer, setShowCyclingLayer] = useState(false);
   const [showPedestrianLayer, setShowPedestrianLayer] = useState(false);
+  const [showCO2Heatmap, setShowCO2Heatmap] = useState(false);
   const [archiveBusRoutes, setArchiveBusRoutes] = useState<Route[]>([]);
   const [archiveBusLineFeatures, setArchiveBusLineFeatures] = useState<GeoJSON.Feature<GeoJSON.LineString>[]>([]);
   const [archiveBusStopFeatures, setArchiveBusStopFeatures] = useState<GeoJSON.Feature<GeoJSON.Point>[]>([]);
@@ -1304,6 +1305,7 @@ export function TransitMap() {
     setShowSewerageLines(get("t_showSewerageLines"));
     setShowCyclingLayer(get("t_showCyclingLayer"));
     setShowPedestrianLayer(get("t_showPedestrianLayer"));
+    setShowCO2Heatmap(get("t_showCO2Heatmap"));
     // darkMode is already initialized from localStorage via useState initializer
     setHighContrast(get("highContrast"));
   }, []);
@@ -1319,6 +1321,7 @@ export function TransitMap() {
   useEffect(() => { localStorage.setItem("t_showSewerageLines", showSewerageLines ? "1" : "0"); }, [showSewerageLines]);
   useEffect(() => { localStorage.setItem("t_showCyclingLayer", showCyclingLayer ? "1" : "0"); }, [showCyclingLayer]);
   useEffect(() => { localStorage.setItem("t_showPedestrianLayer", showPedestrianLayer ? "1" : "0"); }, [showPedestrianLayer]);
+  useEffect(() => { localStorage.setItem("t_showCO2Heatmap", showCO2Heatmap ? "1" : "0"); }, [showCO2Heatmap]);
 
   // Simulation — dim inactive routes on map
   useEffect(() => {
@@ -2725,6 +2728,60 @@ useEffect(() => {
     map.setLayoutProperty("pedestrian-line", "visibility", showPedestrianLayer ? "visible" : "none");
   }
 }, [darkMode, mapLoaded, sewerageGeoJSON, showPedestrianLayer]);
+
+// ── render CO2 heatmap layer
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded) return;
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  // Red car-dependent background covering neighbourhoods
+  if (!map.getLayer("co2-background")) {
+    if (map.getSource("neighbourhoods")) {
+      map.addLayer({
+        id: "co2-background",
+        type: "fill",
+        source: "neighbourhoods",
+        layout: { visibility: showCO2Heatmap ? "visible" : "none" },
+        paint: {
+          "fill-color": "rgba(34, 197, 94, 0.04)",
+        }
+      }, firstLabelLayer);
+    }
+  } else {
+    map.setLayoutProperty("co2-background", "visibility", showCO2Heatmap ? "visible" : "none");
+  }
+
+  // Green Heatmap for transit dense areas
+  if (!map.getLayer("co2-transit-heatmap")) {
+    if (map.getSource("bus-stops-source")) {
+      map.addLayer({
+        id: "co2-transit-heatmap",
+        type: "heatmap",
+        source: "bus-stops-source",
+        layout: { visibility: showCO2Heatmap ? "visible" : "none" },
+        paint: {
+          "heatmap-weight": 1,
+          "heatmap-intensity": ["interpolate", ["linear"], ["zoom"], 10, 0.2, 15, 1],
+          "heatmap-color": [
+            "interpolate", ["linear"], ["heatmap-density"],
+            0, "rgba(239, 68, 68, 0)",
+            0.6, "rgba(234, 179, 8, 0.2)",
+            0.85, "rgba(249, 115, 22, 0.7)",
+            1, "rgba(239, 68, 68, 0.95)"
+          ],
+          "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 10, 6, 15, 25],
+          "heatmap-opacity": 0.8,
+        }
+      }, firstLabelLayer);
+    }
+  } else {
+    map.setLayoutProperty("co2-transit-heatmap", "visibility", showCO2Heatmap ? "visible" : "none");
+  }
+}, [darkMode, mapLoaded, showCO2Heatmap]);
 
 useEffect(() => {
   const map = mapRef.current;
@@ -5102,6 +5159,46 @@ return (
             )}
           </div>
 
+          {/* ── CO2 Footprint layer section */}
+          <div className="mb-2">
+            <div className="flex items-center gap-1 mb-1">
+              <button
+                onClick={() => setShowCO2Heatmap((v) => !v)}
+                className="flex items-center gap-1 flex-1 text-left"
+              >
+                <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-emerald-500 transition-transform shrink-0 ${showCO2Heatmap ? "" : "-rotate-90"}`}><path d="M2 3l3 4 3-4H2z" /></svg>
+                <span className="text-xs font-semibold text-emerald-600 uppercase tracking-wide">Environmental Impact</span>
+              </button>
+              <button
+                title={showCO2Heatmap ? "Hide CO2 impact" : "Show CO2 impact"}
+                onClick={() => setShowCO2Heatmap((v) => !v)}
+                className="p-0.5 text-stone-400 transition-colors hover:text-stone-700"
+              >
+                {showCO2Heatmap ? (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+                  </svg>
+                )}
+              </button>
+            </div>
+            {showCO2Heatmap && (
+              <div className="pl-4">
+                <div className="flex items-center gap-2 px-1 py-0.5">
+                  <span className="h-1.5 w-4 shrink-0 rounded-full" style={{ background: "#ef4444" }} />
+                  <span className="text-xs text-stone-500">High Emissions (Transit Hubs)</span>
+                </div>
+                <div className="flex items-center gap-2 px-1 py-0.5">
+                  <span className="h-1.5 w-4 shrink-0 rounded-full" style={{ background: "#22c55e" }} />
+                  <span className="text-xs text-stone-500">Low Emissions (Residential/Parks)</span>
+                </div>
+              </div>
+            )}
+          </div>
+
           {generatedRoute && (
             <div className="mt-1 border-t border-stone-100 pt-2">
               <li
@@ -5985,6 +6082,7 @@ return (
                 ["Disruption zones", showDisruption, () => setShowDisruption((v) => !v), "rose"] as const,
                 ["Measure distance", measureMode, () => setMeasureMode((v) => !v), "amber"] as const,
                 ["Sewerage Lines", showSewerageLines, () => setShowSewerageLines((v) => !v), "cyan"] as const,
+                ["CO2 Footprint Heatmap", showCO2Heatmap, () => setShowCO2Heatmap((v) => !v), "emerald"] as const,
               ] as [string, boolean, () => void, string][]).map(([label, on, toggle]) => (
                 <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
                   <span>{label}</span>
