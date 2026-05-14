@@ -849,6 +849,10 @@ export function TransitMap() {
   const [metroStationsGeoJSON, setMetroStationsGeoJSON] = useState<GeoJSON.FeatureCollection<GeoJSON.Point> | null>(null);
   const [terribleAccessGeoJSON, setTerribleAccessGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
   const [showTerribleAccess, setShowTerribleAccess] = useState(true);
+  const [sewerageGeoJSON, setSewerageGeoJSON] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [showSewerageLines, setShowSewerageLines] = useState(false);
+  const [showCyclingLayer, setShowCyclingLayer] = useState(false);
+  const [showPedestrianLayer, setShowPedestrianLayer] = useState(false);
   const [archiveBusRoutes, setArchiveBusRoutes] = useState<Route[]>([]);
   const [archiveBusLineFeatures, setArchiveBusLineFeatures] = useState<GeoJSON.Feature<GeoJSON.LineString>[]>([]);
   const [archiveBusStopFeatures, setArchiveBusStopFeatures] = useState<GeoJSON.Feature<GeoJSON.Point>[]>([]);
@@ -1297,6 +1301,9 @@ export function TransitMap() {
     setShowServiceHeatmap(get("t_showServiceHeatmap"));
     const terribleStored = localStorage.getItem("t_showTerribleAccess");
     setShowTerribleAccess(terribleStored === null ? true : terribleStored === "1");
+    setShowSewerageLines(get("t_showSewerageLines"));
+    setShowCyclingLayer(get("t_showCyclingLayer"));
+    setShowPedestrianLayer(get("t_showPedestrianLayer"));
     // darkMode is already initialized from localStorage via useState initializer
     setHighContrast(get("highContrast"));
   }, []);
@@ -1309,6 +1316,9 @@ export function TransitMap() {
   useEffect(() => { localStorage.setItem("t_showCoverageZones", showCoverageZones ? "1" : "0"); }, [showCoverageZones]);
   useEffect(() => { localStorage.setItem("t_showServiceHeatmap", showServiceHeatmap ? "1" : "0"); }, [showServiceHeatmap]);
   useEffect(() => { localStorage.setItem("t_showTerribleAccess", showTerribleAccess ? "1" : "0"); }, [showTerribleAccess]);
+  useEffect(() => { localStorage.setItem("t_showSewerageLines", showSewerageLines ? "1" : "0"); }, [showSewerageLines]);
+  useEffect(() => { localStorage.setItem("t_showCyclingLayer", showCyclingLayer ? "1" : "0"); }, [showCyclingLayer]);
+  useEffect(() => { localStorage.setItem("t_showPedestrianLayer", showPedestrianLayer ? "1" : "0"); }, [showPedestrianLayer]);
 
   // Simulation — dim inactive routes on map
   useEffect(() => {
@@ -2528,6 +2538,193 @@ useEffect(() => {
     map.setLayoutProperty("terrible-access-outline", "visibility", showTerribleAccess ? "visible" : "none");
   }
 }, [darkMode, mapLoaded, terribleAccessGeoJSON, showTerribleAccess]);
+
+// ── fetch sidewalk + pedestrian GeoJSON and render as Sewerage Lines overlay
+useEffect(() => {
+  let cancelled = false;
+  fetch("/blrCycleSidewalks.geojson")
+    .then((res) => res.json())
+    .then((fc: GeoJSON.FeatureCollection) => {
+      if (cancelled) return;
+      setSewerageGeoJSON(fc);
+    })
+    .catch((err) => console.error("Failed to load blrCycleSidewalks.geojson:", err));
+  return () => { cancelled = true; };
+}, []);
+
+// ── render sewerage lines (sidewalk + pedestrian) layer
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !sewerageGeoJSON) return;
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  if (!map.getSource("sewerage-lines")) {
+    map.addSource("sewerage-lines", {
+      type: "geojson",
+      data: sewerageGeoJSON,
+    });
+  } else {
+    (map.getSource("sewerage-lines") as mapboxgl.GeoJSONSource).setData(sewerageGeoJSON);
+  }
+
+  // Fill layer for polygon features (sewerage area coverage)
+  if (!map.getLayer("sewerage-fill")) {
+    map.addLayer(
+      {
+        id: "sewerage-fill",
+        type: "fill",
+        source: "sewerage-lines",
+        filter: ["in", ["geometry-type"], ["literal", ["Polygon", "MultiPolygon"]]],
+        layout: {
+          visibility: showSewerageLines ? "visible" : "none",
+        },
+        paint: {
+          "fill-color": "rgba(180, 83, 9, 0.15)",
+          "fill-outline-color": "rgba(180, 83, 9, 0.55)",
+        },
+      } as mapboxgl.FillLayer,
+      firstLabelLayer,
+    );
+  } else {
+    map.setPaintProperty("sewerage-fill", "fill-color", "rgba(180, 83, 9, 0.15)");
+    map.setPaintProperty("sewerage-fill", "fill-outline-color", "rgba(180, 83, 9, 0.55)");
+    map.setLayoutProperty("sewerage-fill", "visibility", showSewerageLines ? "visible" : "none");
+  }
+
+  // Line layer for sewerage pipeline network
+  if (!map.getLayer("sewerage-line")) {
+    map.addLayer(
+      {
+        id: "sewerage-line",
+        type: "line",
+        source: "sewerage-lines",
+        filter: ["in", ["geometry-type"], ["literal", ["LineString", "MultiLineString"]]],
+        layout: {
+          visibility: showSewerageLines ? "visible" : "none",
+          "line-cap": "round",
+          "line-join": "round",
+        },
+        paint: {
+          "line-color": "#b45309",
+          "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.8, 14, 2.2, 17, 3.5] as unknown as number,
+          "line-opacity": 0.82,
+          "line-dasharray": [3, 1.5] as unknown as number[],
+        },
+      } as mapboxgl.LineLayer,
+      firstLabelLayer,
+    );
+  } else {
+    map.setPaintProperty("sewerage-line", "line-color", "#b45309");
+    map.setLayoutProperty("sewerage-line", "visibility", showSewerageLines ? "visible" : "none");
+  }
+}, [darkMode, mapLoaded, sewerageGeoJSON, showSewerageLines]);
+
+// ── render cycling layer (cycleways from blrCycleSidewalks dataset)
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !sewerageGeoJSON) return;
+
+  // Ensure the shared source exists
+  if (!map.getSource("sewerage-lines")) return;
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  if (!map.getLayer("cycling-line")) {
+    map.addLayer(
+      {
+        id: "cycling-line",
+        type: "line",
+        source: "sewerage-lines",
+        filter: [
+          "any",
+          ["==", ["get", "highway"], "cycleway"],
+          ["has", "cycleway"],
+          ["has", "cycleway:left"],
+          ["has", "cycleway:right"],
+          ["has", "cycleway:both"],
+        ],
+        layout: {
+          visibility: showCyclingLayer ? "visible" : "none",
+          "line-cap": "round",
+          "line-join": "round",
+        },
+        paint: {
+          "line-color": "#16a34a",
+          "line-width": ["interpolate", ["linear"], ["zoom"], 10, 1, 14, 2.5, 17, 4] as unknown as number,
+          "line-opacity": 0.9,
+        },
+      } as mapboxgl.LineLayer,
+      firstLabelLayer,
+    );
+  } else {
+    map.setLayoutProperty("cycling-line", "visibility", showCyclingLayer ? "visible" : "none");
+  }
+}, [darkMode, mapLoaded, sewerageGeoJSON, showCyclingLayer]);
+
+// ── render pedestrian layer (footways, paths, pedestrian areas)
+useEffect(() => {
+  const map = mapRef.current;
+  if (!map || !mapLoaded || !sewerageGeoJSON) return;
+
+  if (!map.getSource("sewerage-lines")) return;
+
+  const firstLabelLayer = map.getStyle()?.layers?.find(
+    (l) => l.type === "symbol" && (l.layout as Record<string, unknown>)?.["text-field"],
+  )?.id;
+
+  // Fill for pedestrian polygon areas
+  if (!map.getLayer("pedestrian-fill")) {
+    map.addLayer(
+      {
+        id: "pedestrian-fill",
+        type: "fill",
+        source: "sewerage-lines",
+        filter: ["all",
+          ["in", ["geometry-type"], ["literal", ["Polygon", "MultiPolygon"]]],
+          ["in", ["get", "highway"], ["literal", ["pedestrian", "footway", "path"]]],
+        ],
+        layout: { visibility: showPedestrianLayer ? "visible" : "none" },
+        paint: {
+          "fill-color": "rgba(124, 58, 237, 0.15)",
+          "fill-outline-color": "rgba(124, 58, 237, 0.5)",
+        },
+      } as mapboxgl.FillLayer,
+      firstLabelLayer,
+    );
+  } else {
+    map.setLayoutProperty("pedestrian-fill", "visibility", showPedestrianLayer ? "visible" : "none");
+  }
+
+  // Line for pedestrian ways
+  if (!map.getLayer("pedestrian-line")) {
+    map.addLayer(
+      {
+        id: "pedestrian-line",
+        type: "line",
+        source: "sewerage-lines",
+        filter: ["in", ["get", "highway"], ["literal", ["pedestrian", "footway", "path"]]],
+        layout: {
+          visibility: showPedestrianLayer ? "visible" : "none",
+          "line-cap": "round",
+          "line-join": "round",
+        },
+        paint: {
+          "line-color": "#7c3aed",
+          "line-width": ["interpolate", ["linear"], ["zoom"], 10, 0.7, 14, 2, 17, 3.5] as unknown as number,
+          "line-opacity": 0.85,
+        },
+      } as mapboxgl.LineLayer,
+      firstLabelLayer,
+    );
+  } else {
+    map.setLayoutProperty("pedestrian-line", "visibility", showPedestrianLayer ? "visible" : "none");
+  }
+}, [darkMode, mapLoaded, sewerageGeoJSON, showPedestrianLayer]);
 
 useEffect(() => {
   const map = mapRef.current;
@@ -4645,10 +4842,43 @@ return (
             </div>
           </div>
 
+          {/* ── Sewerage Lines toggle in sidebar */}
+          <div className="mb-2">
+            <div className="flex items-center gap-1 mb-1">
+              <span className="flex-1 text-left text-xs font-semibold uppercase tracking-wide text-stone-500">Sewerage Lines</span>
+              <button
+                title={showSewerageLines ? "Hide sewerage lines" : "Show sewerage lines"}
+                onClick={() => setShowSewerageLines((v) => !v)}
+                className="p-0.5 text-stone-400 transition-colors hover:text-stone-700"
+              >
+                {showSewerageLines ? (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+                  </svg>
+                )}
+              </button>
+            </div>
+            {showSewerageLines && (
+              <div className="pl-4">
+                <div className="flex items-center gap-2 rounded-lg px-1 py-1">
+                  <span className="h-0 w-4 shrink-0 border-t-2 border-dashed" style={{ borderColor: "#b45309" }} />
+                  <span className="text-xs text-stone-500">Sewerage pipeline network</span>
+                </div>
+                {!sewerageGeoJSON && (
+                  <p className="text-[10px] text-stone-400 mt-1 animate-pulse">Loading layer data…</p>
+                )}
+              </div>
+            )}
+          </div>
+
           {/* ── Lines sections: grouped by type, custom lines merged in */}
           {(
             [
-              { key: "subway", label: "Subway / LRT", types: ["subway", "lrt"] as Route["type"][] },
+              { key: "subway", label: "Subway / Metro", types: ["subway", "lrt"] as Route["type"][] },
               { key: "bus", label: "Bus", types: ["bus"] as Route["type"][] },
             ]
           ).map(({ key, label, types }) => {
@@ -4793,6 +5023,84 @@ return (
               </div>
             );
           })}
+
+          {/* ── Cycling layer section */}
+          <div className="mb-2 mt-1">
+            <div className="flex items-center gap-1 mb-1">
+              <button
+                onClick={() => setShowCyclingLayer((v) => !v)}
+                className="flex items-center gap-1 flex-1 text-left"
+              >
+                <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-stone-400 transition-transform shrink-0 ${showCyclingLayer ? "" : "-rotate-90"}`}><path d="M2 3l3 4 3-4H2z" /></svg>
+                <span className="text-xs font-semibold text-stone-500 uppercase tracking-wide">Cycling</span>
+              </button>
+              <button
+                title={showCyclingLayer ? "Hide cycling" : "Show cycling"}
+                onClick={() => setShowCyclingLayer((v) => !v)}
+                className="p-0.5 text-stone-400 transition-colors hover:text-stone-700"
+              >
+                {showCyclingLayer ? (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+                  </svg>
+                )}
+              </button>
+            </div>
+            {showCyclingLayer && (
+              <div className="pl-4">
+                <div className="flex items-center gap-2 px-1 py-0.5">
+                  <span className="h-1.5 w-4 shrink-0 rounded-full" style={{ background: "#16a34a" }} />
+                  <span className="text-xs text-stone-500">Cycleways network</span>
+                </div>
+                {!sewerageGeoJSON && <p className="text-[10px] text-stone-400 mt-1 animate-pulse">Loading…</p>}
+              </div>
+            )}
+          </div>
+
+          {/* ── Pedestrian layer section */}
+          <div className="mb-2">
+            <div className="flex items-center gap-1 mb-1">
+              <button
+                onClick={() => setShowPedestrianLayer((v) => !v)}
+                className="flex items-center gap-1 flex-1 text-left"
+              >
+                <svg viewBox="0 0 10 10" fill="currentColor" className={`h-2.5 w-2.5 text-stone-400 transition-transform shrink-0 ${showPedestrianLayer ? "" : "-rotate-90"}`}><path d="M2 3l3 4 3-4H2z" /></svg>
+                <span className="text-xs font-semibold text-stone-500 uppercase tracking-wide">Pedestrian</span>
+              </button>
+              <button
+                title={showPedestrianLayer ? "Hide pedestrian" : "Show pedestrian"}
+                onClick={() => setShowPedestrianLayer((v) => !v)}
+                className="p-0.5 text-stone-400 transition-colors hover:text-stone-700"
+              >
+                {showPedestrianLayer ? (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M1 8c1.5-3 4-5 7-5s5.5 2 7 5c-1.5 3-4 5-7 5S2.5 11 1 8z" /><circle cx="8" cy="8" r="2.5" />
+                  </svg>
+                ) : (
+                  <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
+                    <path d="M2 2l12 12M6.5 6.6A3 3 0 0 0 9.4 9.5" /><path d="M4.2 4.3C2.9 5.2 1.8 6.5 1 8c1.5 3 4 5 7 5a8 8 0 0 0 3.5-.8M6 2.3A8 8 0 0 1 8 2c3 0 5.5 2 7 5-0.5 1-1.2 2-2 2.7" />
+                  </svg>
+                )}
+              </button>
+            </div>
+            {showPedestrianLayer && (
+              <div className="pl-4">
+                <div className="flex items-center gap-2 px-1 py-0.5">
+                  <span className="h-1.5 w-4 shrink-0 rounded-full" style={{ background: "#7c3aed" }} />
+                  <span className="text-xs text-stone-500">Footways &amp; pedestrian paths</span>
+                </div>
+                <div className="flex items-center gap-2 px-1 py-0.5">
+                  <span className="h-1.5 w-4 shrink-0 rounded-full" style={{ background: "rgba(124,58,237,0.4)" }} />
+                  <span className="text-xs text-stone-500">Pedestrian zones (filled)</span>
+                </div>
+                {!sewerageGeoJSON && <p className="text-[10px] text-stone-400 mt-1 animate-pulse">Loading…</p>}
+              </div>
+            )}
+          </div>
 
           {generatedRoute && (
             <div className="mt-1 border-t border-stone-100 pt-2">
@@ -5676,6 +5984,7 @@ return (
                 ["Catchment circles", showCatchment, () => setShowCatchment((v) => !v), "emerald"] as const,
                 ["Disruption zones", showDisruption, () => setShowDisruption((v) => !v), "rose"] as const,
                 ["Measure distance", measureMode, () => setMeasureMode((v) => !v), "amber"] as const,
+                ["Sewerage Lines", showSewerageLines, () => setShowSewerageLines((v) => !v), "cyan"] as const,
               ] as [string, boolean, () => void, string][]).map(([label, on, toggle]) => (
                 <button key={label} onClick={toggle} className="flex w-full items-center justify-between px-4 py-2 text-sm text-stone-600 hover:bg-stone-50 transition-colors">
                   <span>{label}</span>
