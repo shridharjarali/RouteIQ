@@ -83,10 +83,23 @@ function routeColor(index: number): string {
   return ROUTE_PALETTE[index % ROUTE_PALETTE.length]!;
 }
 
+function sanitizeRouteJson(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[^{]*({[\s\S]*})[^}]*$/m, "$1")
+    .replace(/,\s*([}\]])/g, "$1");
+}
+
 function extractRoute(text: string): ParsedRoute | null {
-  const match = /```route\s*([\s\S]*?)```/.exec(text);
-  if (!match) return null;
-  try { return JSON.parse(match[1]!) as ParsedRoute; } catch { return null; }
+  const block = /```route\s*([\s\S]*?)```/i.exec(text)?.[1];
+  const loose = /\{[\s\S]*"stops"[\s\S]*\}/i.exec(text)?.[0];
+  const candidate = block ?? loose;
+  if (!candidate) return null;
+  try {
+    return JSON.parse(sanitizeRouteJson(candidate)) as ParsedRoute;
+  } catch {
+    return null;
+  }
 }
 
 function stripBlocks(text: string): string {
@@ -248,8 +261,8 @@ function openFullReport(
 
   const stopsList = finalRoute
     ? finalRoute.stops.map((s, i) =>
-        `<li style="padding:.2rem 0;">${i + 1}. ${escapeHtml(s.name)} <span>(${s.coords[1].toFixed(4)}, ${s.coords[0].toFixed(4)})</span></li>`
-      ).join("")
+      `<li style="padding:.2rem 0;">${i + 1}. ${escapeHtml(s.name)} <span>(${s.coords[1].toFixed(4)}, ${s.coords[0].toFixed(4)})</span></li>`
+    ).join("")
     : "";
 
   const neighbourhoodChips = neighbourhoods.map((n) => `<span class="chip">${escapeHtml(n)}</span>`).join("");
@@ -708,7 +721,7 @@ function FinalRecommendationCard({
           >
             Full report
             <svg viewBox="0 0 10 10" fill="none" className="h-2.5 w-2.5" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M2 8L8 2M4.5 2H8v3.5"/>
+              <path d="M2 8L8 2M4.5 2H8v3.5" />
             </svg>
           </button>
         </div>
@@ -894,7 +907,7 @@ export function ChatPanel({
     sessionTimestamp.current = new Date();
     setView("live");
     void startCouncil();
-  // eslint-disable-next-line react-hooks/exhaustive-deps
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, startNew]);
 
   useEffect(() => {
@@ -1102,7 +1115,7 @@ export function ChatPanel({
       title="Drag to resize"
     >
       <svg viewBox="0 0 8 8" className="w-2.5 h-2.5 text-stone-400" fill="currentColor">
-        <circle cx="1.5" cy="6.5" r="1"/><circle cx="4" cy="6.5" r="1"/><circle cx="4" cy="4" r="1"/><circle cx="6.5" cy="6.5" r="1"/><circle cx="6.5" cy="4" r="1"/><circle cx="6.5" cy="1.5" r="1"/>
+        <circle cx="1.5" cy="6.5" r="1" /><circle cx="4" cy="6.5" r="1" /><circle cx="4" cy="4" r="1" /><circle cx="6.5" cy="6.5" r="1" /><circle cx="6.5" cy="4" r="1" /><circle cx="6.5" cy="1.5" r="1" />
       </svg>
     </div>
   );
@@ -1131,7 +1144,7 @@ export function ChatPanel({
         {dragHandle}
         <div className="flex items-center gap-2 border-b border-stone-200/40 px-4 py-3">
           <button onClick={() => setView("live")} className="text-stone-400 hover:text-stone-700">
-            <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3L5 8l5 5"/></svg>
+            <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3L5 8l5 5" /></svg>
           </button>
           <p className="text-sm font-semibold text-stone-800">Session History</p>
           <p className="ml-auto text-xs text-stone-400">{sessions.length} session{sessions.length !== 1 ? "s" : ""}</p>
@@ -1152,7 +1165,7 @@ export function ChatPanel({
                     className="text-[10px] text-stone-400 hover:text-stone-700 transition-colors shrink-0 ml-1"
                     title="Full report"
                   >
-                    <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2 1h5.5L10 3.5V11H2V1z"/><path d="M7 1v3h3"/></svg>
+                    <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2 1h5.5L10 3.5V11H2V1z" /><path d="M7 1v3h3" /></svg>
                   </button>
                 )}
               </div>
@@ -1174,7 +1187,7 @@ export function ChatPanel({
         {dragHandle}
         <div className="flex items-center gap-2 border-b border-stone-200/40 px-4 py-3">
           <button onClick={() => setView("history")} className="text-stone-400 hover:text-stone-700">
-            <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3L5 8l5 5"/></svg>
+            <svg viewBox="0 0 16 16" fill="none" className="h-3.5 w-3.5" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round"><path d="M10 3L5 8l5 5" /></svg>
           </button>
           <div className="min-w-0">
             <p className="text-sm font-semibold text-stone-800 truncate">{session.finalRoute?.name ?? "Council Session"}</p>
@@ -1186,12 +1199,12 @@ export function ChatPanel({
                 onClick={() => openFullReport(session.agentStates, session.finalRoute ?? null, session.neighbourhoods, session.stations, session.timestamp)}
                 className="flex items-center gap-1 text-[11px] font-medium text-stone-500 hover:text-stone-800 transition-colors"
               >
-                <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2 1h5.5L10 3.5V11H2V1z"/><path d="M7 1v3h3"/><path d="M4 6h4M4 8h3"/></svg>
+                <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round"><path d="M2 1h5.5L10 3.5V11H2V1z" /><path d="M7 1v3h3" /><path d="M4 6h4M4 8h3" /></svg>
                 Full report
               </button>
             )}
             <button onClick={onClose} className="text-stone-400 hover:text-stone-600">
-              <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M1 1l10 10M11 1L1 11"/></svg>
+              <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M1 1l10 10M11 1L1 11" /></svg>
             </button>
           </div>
         </div>
@@ -1220,13 +1233,13 @@ export function ChatPanel({
               className="flex items-center gap-1.5 rounded-lg px-2 py-1 text-[11px] text-stone-500 hover:brightness-95 transition-all"
               style={CARD_STYLE}>
               <svg viewBox="0 0 16 16" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                <circle cx="8" cy="8" r="6.5"/><path d="M8 4.5V8l2.5 2"/>
+                <circle cx="8" cy="8" r="6.5" /><path d="M8 4.5V8l2.5 2" />
               </svg>
               {sessions.length}
             </button>
           )}
           <button onClick={onClose} className="text-stone-400 hover:text-stone-600">
-            <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M1 1l10 10M11 1L1 11"/></svg>
+            <svg viewBox="0 0 12 12" fill="none" className="h-3 w-3" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round"><path d="M1 1l10 10M11 1L1 11" /></svg>
           </button>
         </div>
       </div>

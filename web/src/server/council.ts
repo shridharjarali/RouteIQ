@@ -168,12 +168,12 @@ interface Agent {
 }
 
 const AGENTS: Agent[] = [
-  { key: "planner_a",  name: "Alex Chen",          role: "Ridership Planner",      color: "#2563eb", system: PLANNER_A_SYSTEM,  model: DEFAULT_OPENROUTER_MODEL, maxTokens: 700 },
-  { key: "planner_b",  name: "Jordan Park",         role: "Infrastructure Analyst", color: "#16a34a", system: PLANNER_B_SYSTEM,  model: DEFAULT_OPENROUTER_MODEL, maxTokens: 700 },
-  { key: "nimby",      name: "Margaret Thompson",   role: "Neighbourhood Rep",      color: "#dc2626", system: NIMBY_SYSTEM,      model: DEFAULT_OPENROUTER_MODEL, maxTokens: 300 },
-  { key: "pr",         name: "Devon Walsh",         role: "PR Director",            color: "#d97706", system: PR_SYSTEM,         model: DEFAULT_OPENROUTER_MODEL, maxTokens: 300 },
-  { key: "rebuttal",   name: "Alex & Jordan",       role: "Joint Rebuttal",         color: "#7c3aed", system: REBUTTAL_SYSTEM,   model: DEFAULT_OPENROUTER_MODEL, maxTokens: 700 },
-  { key: "commission", name: "Planning Commission", role: "Final Decision",         color: "#0f172a", system: COMMISSION_SYSTEM, model: DEFAULT_OPENROUTER_MODEL, maxTokens: 800 },
+  { key: "planner_a", name: "Alex Chen", role: "Ridership Planner", color: "#2563eb", system: PLANNER_A_SYSTEM, model: DEFAULT_OPENROUTER_MODEL, maxTokens: 700 },
+  { key: "planner_b", name: "Jordan Park", role: "Infrastructure Analyst", color: "#16a34a", system: PLANNER_B_SYSTEM, model: DEFAULT_OPENROUTER_MODEL, maxTokens: 700 },
+  { key: "nimby", name: "Margaret Thompson", role: "Neighbourhood Rep", color: "#dc2626", system: NIMBY_SYSTEM, model: DEFAULT_OPENROUTER_MODEL, maxTokens: 300 },
+  { key: "pr", name: "Devon Walsh", role: "PR Director", color: "#d97706", system: PR_SYSTEM, model: DEFAULT_OPENROUTER_MODEL, maxTokens: 300 },
+  { key: "rebuttal", name: "Alex & Jordan", role: "Joint Rebuttal", color: "#7c3aed", system: REBUTTAL_SYSTEM, model: DEFAULT_OPENROUTER_MODEL, maxTokens: 700 },
+  { key: "commission", name: "Planning Commission", role: "Final Decision", color: "#0f172a", system: COMMISSION_SYSTEM, model: DEFAULT_OPENROUTER_MODEL, maxTokens: 800 },
 ];
 
 // ── SSE / extraction helpers ───────────────────────────────────────────────────
@@ -182,10 +182,23 @@ function sse(payload: Record<string, unknown>): string {
   return "data: " + JSON.stringify(payload) + "\n\n";
 }
 
+function sanitizeRouteJson(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[^{]*({[\s\S]*})[^}]*$/m, "$1")
+    .replace(/,\s*([}\]])/g, "$1");
+}
+
 function extractRoute(text: string): Record<string, unknown> | null {
-  const m = /```route\s*(.*?)```/s.exec(text);
-  if (!m) return null;
-  try { return JSON.parse(m[1]!.trim()) as Record<string, unknown>; } catch { return null; }
+  const block = /```route\s*([\s\S]*?)```/i.exec(text)?.[1];
+  const loose = /\{[\s\S]*"stops"[\s\S]*\}/i.exec(text)?.[0];
+  const candidate = block ?? loose;
+  if (!candidate) return null;
+  try {
+    return JSON.parse(sanitizeRouteJson(candidate)) as Record<string, unknown>;
+  } catch {
+    return null;
+  }
 }
 
 function extractQuote(text: string): string | null {

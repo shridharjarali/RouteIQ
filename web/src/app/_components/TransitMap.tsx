@@ -285,11 +285,13 @@ function snapToNearbyRouteVertex(
 }
 
 function normalizeLngLat(
-  coords: [number, number],
+  coords: [number, number] | [string, string] | [number, string] | [string, number],
   anchor: [number, number] = BENGALURU_CENTER,
 ): [number, number] {
-  const [a, b] = coords;
-  if (!Number.isFinite(a) || !Number.isFinite(b)) return coords;
+  const [rawA, rawB] = coords;
+  const a = typeof rawA === "string" ? Number(rawA) : rawA;
+  const b = typeof rawB === "string" ? Number(rawB) : rawB;
+  if (!Number.isFinite(a) || !Number.isFinite(b)) return [Number(rawA), Number(rawB)];
 
   const asIs: [number, number] = [a, b];
   const swapped: [number, number] = [b, a];
@@ -307,12 +309,18 @@ function normalizeParsedRoute(
   anchor: [number, number] = BENGALURU_CENTER,
 ): Omit<ParsedRoute, "type"> & { type: Route["type"] } {
   const normalizedType: Route["type"] = route.type === "streetcar" ? "lrt" : route.type;
+  const normalizedStops = route.stops
+    .map((stop) => {
+      const coords = normalizeLngLat(stop.coords as unknown as [number, number], anchor);
+      if (!Number.isFinite(coords[0]) || !Number.isFinite(coords[1])) return null;
+      return { ...stop, coords };
+    })
+    .filter((stop): stop is { name: string; coords: [number, number] } => stop !== null);
+
   return {
     ...route,
     type: normalizedType,
-    stops: route.stops
-      .map((stop) => ({ ...stop, coords: normalizeLngLat(stop.coords, anchor) }))
-      .filter((stop) => Number.isFinite(stop.coords[0]) && Number.isFinite(stop.coords[1])),
+    stops: normalizedStops,
   };
 }
 
